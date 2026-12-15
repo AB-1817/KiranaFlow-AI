@@ -212,12 +212,29 @@ export default function InnovationsPanel({ result }: Props) {
           <Row label="Final Confidence" value={`${(confScore * 100).toFixed(1)}%`} highlight />
           <Row label="Review Route" value={result.review_route} />
           <Row label="High-Risk Flags" value={highRisk > 0 ? `${highRisk} flag(s) — penalty applied` : 'None'} />
-          <Row label="EXIF Trust Gate" value={result.raw_metadata.mode === 'demo' ? 'Demo mode' : 'Active'} />
+          <Row
+            label="EXIF & Fraud Gate"
+            value={typeof result.trust_score === 'number' ? `Trust ${(result.trust_score * 100).toFixed(0)}%` : 'Active'}
+          />
+          <Row
+            label="Calibration Mode"
+            value={
+              result.data_provenance?.calibration_status === 'outcome_calibrated_empirical'
+                ? `Empirical (×${(result.data_provenance.calibration_multiplier ?? 1).toFixed(2)}, n=${result.data_provenance.calibration_samples ?? 0})`
+                : 'Static proxy prior'
+            }
+          />
         </div>
 
-        <div className="mt-2 text-[10px] text-amber-600/80 bg-amber-500/[0.05] rounded-lg px-3 py-2 border border-amber-500/10">
-          ⚠ Post-disbursement EMI feedback loop not yet implemented — confidence is static per assessment.
-        </div>
+        {result.data_provenance?.calibration_status === 'outcome_calibrated_empirical' ? (
+          <div className="mt-2 text-[10px] text-emerald-700 bg-emerald-500/[0.07] rounded-lg px-3 py-2 border border-emerald-500/20">
+            Calibrated against {result.data_provenance.calibration_samples ?? 0} live post-disbursement repayment outcomes recorded via /v1/outcomes.
+          </div>
+        ) : (
+          <div className="mt-2 text-[10px] text-amber-600/80 bg-amber-500/[0.05] rounded-lg px-3 py-2 border border-amber-500/10">
+            Awaiting at least 5 non-sandbox EMI repayment outcomes via /v1/outcomes — currently using static confidence priors.
+          </div>
+        )}
       </div>
 
     </div>

@@ -101,6 +101,7 @@ export default function LandingPage() {
         <div className="flex flex-wrap items-center justify-center gap-4">
           <Link href="/underwrite" className="btn-primary"><IconBolt /> Run Live Assessment</Link>
           <Link href="/portfolio" className="btn-secondary"><IconChart /> View Portfolio</Link>
+          <Link href="/console" className="btn-secondary">B2B API Console</Link>
         </div>
 
         {/* Stats */}

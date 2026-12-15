@@ -7,6 +7,7 @@ import L from 'leaflet'
 interface Props {
   lat: number
   lon: number
+  hasSelectedCoordinates?: boolean
   onSelect: (lat: number, lon: number, address?: string) => void
 }
 
@@ -30,7 +31,7 @@ function MapCenterer({ lat, lon }: { lat: number; lon: number }) {
   return null
 }
 
-export default function LocationPickerMap({ lat, lon, onSelect }: Props) {
+export default function LocationPickerMap({ lat, lon, hasSelectedCoordinates = false, onSelect }: Props) {
   const [pulsing, setPulsing] = useState(false)
   const markerRef = useRef<L.Marker>(null)
 
@@ -67,28 +68,22 @@ export default function LocationPickerMap({ lat, lon, onSelect }: Props) {
     }
   }
 
-  // Mock multiplier logic based on coords
-  const tierMock = (lat + lon) % 2 > 1 ? { tier: 'Elite', mult: '1.45x' } : { tier: 'Standard', mult: '1.05x' }
-
   return (
     <div className="relative w-full h-[300px] rounded-xl overflow-hidden shadow-[inset_0_0_20px_rgba(245,78,0,0.05)] border border-[var(--hairline)] bg-[var(--surface)]">
-      
+
       {/* Live Coordinate Card Overlay */}
       <div className="absolute top-3 left-3 z-[400] flex flex-col gap-1 pointer-events-none">
         <div className="backdrop-blur-xl bg-[#1c1b17]/90 border border-white/10 px-3 py-2 rounded-lg shadow-lg flex items-center gap-3">
           <div className="flex items-center gap-2">
-            <div className="w-1.5 h-1.5 rounded-full bg-[var(--primary)] animate-pulse" />
+            <div className={`w-1.5 h-1.5 rounded-full ${hasSelectedCoordinates ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400'}`} />
             <span className="text-[10px] font-mono font-bold text-white">
               {lat.toFixed(4)}, {lon.toFixed(4)}
             </span>
           </div>
           <div className="h-4 w-px bg-white/20" />
-          <div className="flex items-center gap-1.5">
-            <span className="text-[10px] font-semibold text-slate-300">{tierMock.tier}</span>
-            <span className="text-[10px] font-bold text-[var(--primary)] bg-[rgba(245,78,0,0.15)] px-1.5 rounded">
-              {tierMock.mult}
-            </span>
-          </div>
+          <span className={`text-[10px] font-semibold ${hasSelectedCoordinates ? 'text-emerald-300' : 'text-amber-300'}`}>
+            {hasSelectedCoordinates ? 'GPS LOCKED' : 'PREVIEW ONLY (CLICK MAP)'}
+          </span>
         </div>
       </div>
 

@@ -11,6 +11,8 @@ interface Props {
   setBankStatement: (f: File | null) => void
   supplierBill: UploadedFile | null
   setSupplierBill: (f: UploadedFile | null) => void
+  paymentReceipt: UploadedFile | null
+  setPaymentReceipt: (f: UploadedFile | null) => void
   shopVideo: File | null
   setShopVideo: (f: File | null) => void
   inventoryDays: number
@@ -32,6 +34,7 @@ export default function UploadPanel({
   storePhotos, setStorePhotos,
   bankStatement, setBankStatement,
   supplierBill, setSupplierBill,
+  paymentReceipt, setPaymentReceipt,
   shopVideo, setShopVideo,
   inventoryDays, setInventoryDays,
   receivableDays, setReceivableDays,
@@ -41,16 +44,18 @@ export default function UploadPanel({
   hasMetadataWarning = false,
   lat, setLat, lon, setLon,
 }: Props) {
-  const photosRef = useRef<HTMLInputElement>(null)
-  const bankRef   = useRef<HTMLInputElement>(null)
-  const billRef   = useRef<HTMLInputElement>(null)
-  const videoRef  = useRef<HTMLInputElement>(null)
+  const photosRef  = useRef<HTMLInputElement>(null)
+  const bankRef    = useRef<HTMLInputElement>(null)
+  const billRef    = useRef<HTMLInputElement>(null)
+  const receiptRef = useRef<HTMLInputElement>(null)
+  const videoRef   = useRef<HTMLInputElement>(null)
   const [dragPhoto, setDragPhoto] = useState(false)
   const [address, setAddress] = useState('')
   const [isSearching, setIsSearching] = useState(false)
 
-  const latNum = Number.parseFloat(lat || '18.5204')
-  const lonNum = Number.parseFloat(lon || '73.8567')
+  const hasSelectedCoords = Boolean(lat.trim() && lon.trim())
+  const latNum = hasSelectedCoords ? Number.parseFloat(lat) : 18.5204
+  const lonNum = hasSelectedCoords ? Number.parseFloat(lon) : 73.8567
 
   const handleSearch = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -123,6 +128,7 @@ export default function UploadPanel({
           <div className="mt-3 grid grid-cols-3 gap-1.5">
             {storePhotos.map((photo, i) => (
               <div key={i} className="relative group aspect-square">
+                {/* eslint-disable-next-line @next/next/no-img-element */}
                 <img src={photo.preview} alt={`Store ${i + 1}`} className="w-full h-full object-cover rounded-lg border border-white/[0.08]" />
                 <button
                   onClick={() => setStorePhotos(storePhotos.filter((_, j) => j !== i))}
@@ -170,17 +176,38 @@ export default function UploadPanel({
           </button>
         </form>
 
-        <p className="text-[10px] text-[var(--muted-soft)] mb-2 flex items-center gap-1">
-          <svg className="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
-          </svg>
-          Drag the pin to adjust location precisely
-        </p>
+        <div className="flex items-center justify-between gap-2 mb-2">
+          <p className={`text-[10px] font-medium ${hasSelectedCoords ? 'text-emerald-400' : 'text-amber-400'}`}>
+            {hasSelectedCoords
+              ? `GPS attached: ${latNum.toFixed(4)}, ${lonNum.toFixed(4)}`
+              : 'Preview map centered on Pune — click map, search, or lock GPS'}
+          </p>
+          <div className="flex items-center gap-1.5">
+            {!hasSelectedCoords ? (
+              <button
+                type="button"
+                onClick={() => { setLat('18.520400'); setLon('73.856700'); setAddress('Pune, Maharashtra') }}
+                className="text-[10px] font-bold px-2 py-0.5 rounded bg-white/[0.06] hover:bg-white/[0.12] text-teal-400 border border-white/10"
+              >
+                Use Pune
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => { setLat(''); setLon(''); setAddress('') }}
+                className="text-[10px] font-bold px-2 py-0.5 rounded bg-white/[0.06] hover:bg-red-500/20 text-slate-400 hover:text-red-300 border border-white/10"
+              >
+                Clear
+              </button>
+            )}
+          </div>
+        </div>
 
         <div className="mt-1">
           <LocationPickerMap
             lat={Number.isFinite(latNum) ? latNum : 18.5204}
             lon={Number.isFinite(lonNum) ? lonNum : 73.8567}
+            hasSelectedCoordinates={hasSelectedCoords}
             onSelect={(newLat, newLon, newAddress) => {
               setLat(newLat.toFixed(6))
               setLon(newLon.toFixed(6))
@@ -232,6 +259,7 @@ export default function UploadPanel({
         >
           {supplierBill?.preview ? (
             <div className="relative">
+              {/* eslint-disable-next-line @next/next/no-img-element */}
               <img src={supplierBill.preview} alt="Supplier Bill" className="w-full h-28 object-cover" />
               <div className="absolute inset-0 bg-gradient-to-t from-black/60 to-transparent flex items-end p-2">
                 <p className="text-[10px] text-white font-medium truncate">{supplierBill.file.name}</p>
@@ -249,6 +277,40 @@ export default function UploadPanel({
         <input ref={billRef} type="file" accept="image/jpeg,image/jpg,image/png" onChange={e => {
           const f = e.target.files?.[0]
           if (f) setSupplierBill({ file: f, preview: URL.createObjectURL(f) })
+        }} className="hidden" />
+      </div>
+
+      {/* Payment Receipt (Optional Date Reconciliation) */}
+      <div>
+        <div className="flex items-center justify-between mb-2">
+          <label className="text-xs font-bold text-slate-300">
+            Payment Receipt <span className="text-slate-600 font-normal">(Optional Date Check)</span>
+          </label>
+          {paymentReceipt && (
+            <button onClick={() => setPaymentReceipt(null)} className="text-[10px] text-slate-500 hover:text-red-400">Clear</button>
+          )}
+        </div>
+        <div
+          onClick={() => receiptRef.current?.click()}
+          className={`upload-zone overflow-hidden ${paymentReceipt ? 'border-teal-500/30' : ''}`}
+        >
+          {paymentReceipt?.preview ? (
+            <div className="relative">
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img src={paymentReceipt.preview} alt="Payment Receipt" className="w-full h-24 object-cover" />
+              <div className="absolute inset-0 bg-gradient-to-t from-black/60 to-transparent flex items-end p-2">
+                <p className="text-[10px] text-white font-medium truncate">{paymentReceipt.file.name}</p>
+              </div>
+            </div>
+          ) : (
+            <div className="p-3 text-center">
+              <p className="text-xs text-slate-500 font-medium">Upload UPI / supplier payment slip</p>
+            </div>
+          )}
+        </div>
+        <input ref={receiptRef} type="file" accept="image/jpeg,image/jpg,image/png" onChange={e => {
+          const f = e.target.files?.[0]
+          if (f) setPaymentReceipt({ file: f, preview: URL.createObjectURL(f) })
         }} className="hidden" />
       </div>
 

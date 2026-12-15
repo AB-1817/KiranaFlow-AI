@@ -12,18 +12,26 @@ type ModuleStatus = {
 }
 
 const MODULES: ModuleStatus[] = [
-  { label: 'YOLO Vision',    key: 'model_loaded',       description: 'YOLOv8 product detection model',   critical: true  },
+  { label: 'YOLO Vision',    key: 'yolo_available',     description: 'YOLOv8 product detection engine',   critical: true  },
   { label: 'ML Model (PKL)', key: 'pkl_model_loaded',   description: 'kirana_model.pkl revenue predictor', critical: true  },
-  { label: 'Geo / OSM',      key: 'geo_available',      description: 'OpenStreetMap intelligence',        critical: true  },
-  { label: 'Fraud Engine',   key: 'fraud_available',    description: 'Multi-signal fraud detection',      critical: false },
-  { label: 'OCR Processor',  key: 'ocr_available',      description: 'Supplier bill text extraction',     critical: false },
-  { label: 'EXIF Auditor',   key: 'auditor_available',  description: 'GPS metadata spoofing check',       critical: false },
-  { label: 'Fusion Engine',  key: 'fusion_available',   description: 'CCC + underwriting assembler',      critical: false },
-  { label: 'PDF Parser',     key: 'pdf_available',      description: 'Bank statement extraction',         critical: false },
+  { label: 'Geo / OSM',      key: 'geo_available',      description: 'OpenStreetMap + Census signals',     critical: true  },
+  { label: 'Fusion Engine',  key: 'fusion_available',   description: 'TreeExplainer SHAP + underwriting',  critical: true  },
+  { label: 'Fraud Engine',   key: 'fraud_available',    description: 'pHash & stock staging detection',    critical: false },
+  { label: 'OCR Processor',  key: 'ocr_available',      description: 'Requires local Tesseract binary',    critical: false },
+  { label: 'EXIF Auditor',   key: 'auditor_available',  description: 'GPS & camera tamper verification',   critical: false },
+  { label: 'Bank PDF Parser',key: 'pdf_available',      description: 'pdfplumber transaction extractor',   critical: false },
 ]
 
+function isModuleActive(module: ModuleStatus, health: HealthStatus): boolean {
+  if (module.key === 'yolo_available') {
+    return Boolean(health.yolo_available && (health.model_file_present ?? health.model_loaded))
+  }
+  return Boolean(health[module.key])
+}
+
 function ModuleRow({ module, health }: { module: ModuleStatus; health: HealthStatus }) {
-  const active = !!health[module.key]
+  const active = isModuleActive(module, health)
+  const unavailableLabel = module.critical ? 'DOWN' : module.key === 'ocr_available' ? 'NO BINARY' : 'OFFLINE'
   return (
     <div className="flex items-center gap-3 py-2 border-b border-white/[0.04] last:border-0">
       <span className={`w-2 h-2 rounded-full flex-shrink-0 ${active ? 'bg-emerald-400' : module.critical ? 'bg-red-400' : 'bg-amber-400'}`} />
@@ -38,7 +46,7 @@ function ModuleRow({ module, health }: { module: ModuleStatus; health: HealthSta
             ? 'bg-red-500/10 border-red-500/20 text-red-400'
             : 'bg-amber-500/10 border-amber-500/20 text-amber-400'
       }`}>
-        {active ? 'READY' : module.critical ? 'DOWN' : 'DEMO'}
+        {active ? 'READY' : unavailableLabel}
       </span>
     </div>
   )
@@ -60,7 +68,13 @@ export default function SystemHealthPanel({ onStatusChange }: Props) {
     try {
       const data = await checkHealth()
       setHealth(data)
-      const coreReady = data.model_loaded && data.geo_available && data.fusion_available
+      const coreReady =
+        data.status === 'healthy' &&
+        data.yolo_available &&
+        (data.model_file_present ?? data.model_loaded) &&
+        data.pkl_model_loaded &&
+        data.geo_available &&
+        data.fusion_available
       const next: HealthState = coreReady ? 'healthy' : 'degraded'
       setState(next)
       onStatusChange?.(next, data)
@@ -80,13 +94,13 @@ export default function SystemHealthPanel({ onStatusChange }: Props) {
   }, [])
 
   const stateConfig = {
-    healthy:  { dot: 'bg-emerald-400', text: 'text-emerald-400', label: 'All Systems Ready', ring: 'ring-emerald-500/30' },
-    degraded: { dot: 'bg-amber-400',   text: 'text-amber-400',   label: 'Demo Mode Active',  ring: 'ring-amber-500/30'  },
+    healthy:  { dot: 'bg-emerald-400', text: 'text-emerald-400', label: 'Core Engine Ready',  ring: 'ring-emerald-500/30' },
+    degraded: { dot: 'bg-amber-400',   text: 'text-amber-400',   label: 'Degraded Mode',      ring: 'ring-amber-500/30'  },
     offline:  { dot: 'bg-red-400',     text: 'text-red-400',     label: 'API Offline',        ring: 'ring-red-500/30'    },
     loading:  { dot: 'bg-slate-500',   text: 'text-slate-400',   label: 'Connecting…',        ring: 'ring-slate-500/20'  },
   }[state]
 
-  const readyCount = health ? MODULES.filter(m => !!health[m.key]).length : 0
+  const readyCount = health ? MODULES.filter(m => isModuleActive(m, health)).length : 0
 
   return (
     <div className="relative">

@@ -1,6 +1,5 @@
 /**
- * KiranaFlow AI — TypeScript interfaces matching the real backend API schema
- * Backend: api.py — PredictionResponse model
+ * KiranaFlow AI — TypeScript interfaces matching the real backend /predict, /health & /v1 schemas.
  */
 
 export interface PerImageResult {
@@ -10,19 +9,20 @@ export interface PerImageResult {
   confidence_mean: number
   image_width: number
   image_height: number
+  class_ids?: number[]
 }
 
 export interface VisionFeatures {
-  // Primary signals
   total_product_detections: number
   shelf_density_index: number
   inventory_value_proxy: number
   sku_diversity_proxy: number
   refill_signal_proxy: string
   images_analyzed: number
-  demo_mode: boolean
+  demo_mode?: boolean
+  calibration_note?: string
+  category_value_breakdown?: Record<string, any>
   per_image: PerImageResult[]
-  // Legacy compat fields
   total_products_detected: number
   total_bbox_area: number
   total_image_area: number
@@ -38,11 +38,20 @@ export interface GeoFeatures {
   competition_density: number
   latitude: number | null
   longitude: number | null
+  geo_source?: 'live' | 'cached' | 'fallback' | string
+  demand_score?: number
+  population_density?: number
+  node_density?: number
+  poi_count?: number
+  data_confidence?: string
+  city_name?: string | null
 }
 
 export interface ShapContribution {
   feature: string
   value: number
+  raw_feature?: string | null
+  shap_inr?: number | null
 }
 
 export interface RiskFlag {
@@ -59,6 +68,44 @@ export interface RawMetadata {
   lon: number | null
 }
 
+export interface BankAnalysis {
+  pages: number
+  transaction_count?: number
+  estimated_transactions?: number
+  upi_transaction_count?: number
+  credit_count?: number
+  debit_count?: number
+  total_credits?: number
+  total_debits?: number
+  estimated_monthly_inflow?: number
+  date_span_days?: number
+  text_length?: number
+  parsed: boolean
+  status: string
+}
+
+export interface PaymentReconciliation {
+  status: 'not_provided' | 'matched' | 'mismatch' | 'insufficient_data' | 'ocr_binary_missing' | string
+  bill_date?: string | null
+  payment_date?: string | null
+}
+
+export interface DataProvenance {
+  geo_source?: string
+  ocr_status?: string
+  bank_parser_status?: string
+  payment_reconciliation?: string
+  video_status?: string
+  vision_model?: string
+  gatekeeper_backends?: Record<string, any>
+  attribution_mode?: 'tree_shap' | 'heuristic_proxy' | 'none_rejected' | string
+  shap_base_value?: number | null
+  calibration_status?: string
+  calibration_multiplier?: number
+  calibration_samples?: number
+  vision_valuation_mode?: string
+}
+
 export interface PredictionResponse {
   // Core financials
   monthly_revenue: number
@@ -67,17 +114,24 @@ export interface PredictionResponse {
   monthly_revenue_range: [number, number]
   monthly_income_range: [number, number]
   safe_loan_band: string
+  recommended_loan_amount?: number
   confidence_score: number
+  trust_score?: number
   ccc_tier: string
   ccc_value?: number
   session_id?: string
+  assessment_id?: string
+  external_ref_id?: string | null
+  is_sandbox?: boolean
   inventory_days?: number
   receivable_days?: number
   payable_days?: number
   // Geo
   location_tier: string
   geo_multiplier: number
-  // Status
+  // Decisioning & status
+  decision_status?: 'AUTO_APPROVE' | 'MANUAL_REVIEW' | 'REJECTED_FRAUD' | 'REJECTED_INVALID_EVIDENCE' | string
+  reason_codes?: string[]
   fraud_status: string
   review_route: string
   fraud_flags: string[]
@@ -88,21 +142,45 @@ export interface PredictionResponse {
   geo_features: GeoFeatures
   shap_contributions: ShapContribution[]
   risk_flags: RiskFlag[]
-  raw_metadata: RawMetadata
+  raw_metadata?: RawMetadata
+  video_analysis?: Record<string, any> | null
+  bank_analysis?: BankAnalysis | null
+  payment_reconciliation?: PaymentReconciliation | null
+  data_provenance?: DataProvenance
 }
 
 export interface HealthStatus {
   status: string
   yolo_available: boolean
   model_loaded: boolean
+  model_file_present?: boolean
   model_path: string | null
   pkl_model_loaded: boolean
   geo_available: boolean
   fraud_available: boolean
   ocr_available: boolean
+  ocr_module_loaded?: boolean
   auditor_available: boolean
   fusion_available: boolean
+  bank_parser_available?: boolean
   pdf_available: boolean
+  gatekeeper?: {
+    siglip_loaded?: boolean
+    siglip_cached?: boolean
+    coco_loaded?: boolean
+    coco_weights_present?: boolean
+  }
+}
+
+export interface GatekeeperRejectionDetail {
+  error?: string
+  message?: string
+  reason_codes?: string[]
+  per_image?: Array<{
+    file?: string
+    passed?: boolean
+    reason_codes?: string[]
+  }>
 }
 
 export interface UploadedFile {
@@ -129,3 +207,70 @@ export interface FlashcardData {
   proTip: string[]
 }
 
+export interface TenantInfo {
+  id: string
+  name: string
+  business_type: string
+  plan_tier: string
+  monthly_quota: number
+  status: string
+  created_at: string
+}
+
+export interface ApiKeyInfo {
+  key_id: string
+  tenant_id: string
+  name: string
+  key_prefix: string
+  environment: 'live' | 'test' | string
+  scopes: string[]
+  rate_limit_rpm: number
+  is_active: boolean
+  expires_at: string | null
+  last_used_at: string | null
+  created_at: string
+  api_key?: string // Returned ONCE on creation
+}
+
+export interface WebhookInfo {
+  webhook_id: string
+  tenant_id?: string
+  url: string
+  events: string[]
+  is_active: boolean
+  signing_secret?: string // Returned ONCE on creation
+  created_at: string
+}
+
+export interface UsageMetricsResponse {
+  tenant_id: string
+  plan_tier: string
+  monthly_quota: number
+  used_this_month: number
+  remaining_quota: number
+  sandbox_calls: number
+  total_recorded_events: number
+  avg_latency_ms: number
+  by_decision_status: Record<string, number>
+  recent_events: Array<{
+    id: number
+    endpoint: string
+    assessment_id: string | null
+    status_code: number
+    billable_units: number
+    is_sandbox: boolean
+    latency_ms: number
+    created_at: string | null
+  }>
+}
+
+export interface B2BAuditLogEntry {
+  id: number
+  actor_type: string
+  actor_id: string
+  action: string
+  resource_type: string
+  resource_id: string
+  details: Record<string, any>
+  created_at: string | null
+}

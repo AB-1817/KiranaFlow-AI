@@ -1,89 +1,114 @@
 'use client'
 
-import { useState } from 'react'
-import { UploadedFile, PredictionResponse } from '@/types'
-import { submitPrediction } from '@/lib/api'
+import { useEffect, useState } from 'react'
+import { UploadedFile, PredictionResponse, FlashcardData, GatekeeperRejectionDetail } from '@/types'
+import { ApiRequestError, submitPrediction } from '@/lib/api'
 import { validateFiles } from '@/lib/utils'
 import UploadPanel from '@/components/UploadPanel'
 import ResultsPanel from '@/components/ResultsPanel'
 import ValidationPanel from '@/components/ValidationPanel'
-import { saveAssessment } from '@/lib/store'
+import { loadB2BCredentials, saveAssessment } from '@/lib/store'
 import FraudFlashcardModal from '@/components/FraudFlashcardModal'
-import { FlashcardData } from '@/types'
+
+const BENIGN_FLAG_SUBSTRINGS = [
+  'no fraud indicators detected',
+  'bank statement parsing incomplete',
+  'supplier bill value unverified',
+]
+
+function isBenignFlag(flag: string): boolean {
+  const low = flag.toLowerCase()
+  return BENIGN_FLAG_SUBSTRINGS.some(sub => low.includes(sub))
+}
 
 function generateFlashcards(result: PredictionResponse, storePhotos: UploadedFile[]): FlashcardData[] {
   const flashcards: FlashcardData[] = []
+  const seenTitles = new Set<string>()
   let idCounter = 1
-
   const defaultImg = storePhotos.length > 0 ? storePhotos[0].preview : undefined
 
-  // Process risk flags (which have severity)
+  // Process structured high/medium risk flags
   result.risk_flags?.forEach(flag => {
-    if (flag.severity === 'high') {
-      let category = 'General'
-      let proTip = ['Ask the store owner to explain the discrepancy.']
-      let leftLabel = 'Detected Feature'
+    if (flag.severity === 'high' || flag.severity === 'medium') {
+      let category = 'Risk Analysis'
+      let proTip = ['Review evidence documents and verify discrepancies with store owner.']
+      let leftLabel = 'Detected Signal'
       let rightLabel = 'Expected Baseline'
-      let leftValue = 'Anomaly Detected'
-      let rightValue = 'Standard Profile'
-      let logic = `The system detected an anomaly related to: ${flag.flag}. This conflicts with the expected baseline for this store profile.`
+      let leftValue = flag.severity === 'high' ? 'Critical Anomaly' : 'Moderate Anomaly'
+      let rightValue = 'Standard Merchant Profile'
+      let logic = `Automated verification triggered "${flag.flag}" (${flag.severity.toUpperCase()}) from ${flag.source} engine.`
 
       if (flag.flag.toLowerCase().includes('vision') || flag.flag.toLowerCase().includes('inventory')) {
         category = 'Visual Mismatch'
         proTip = [
-          'Verify if recent bulk purchases were made that haven\'t been sold yet.',
-          'Check if the store acts as a micro-wholesaler for nearby stalls.',
-          'Request physical purchase invoices for the high-value stock visible.'
+          'Verify recent bulk purchase invoices for excess visible stock.',
+          'Check if store doubles as a local sub-distributor.',
         ]
         leftLabel = 'Visual Shelf Density'
-        rightLabel = 'Historical Profile'
-        logic = `System detected unusually high inventory relative to the location tier. This suggests temporary stock staging for credit inflation.`
-        leftValue = 'Extensive Inventory'
-        rightValue = 'Low-Tier Expectation'
+        rightLabel = 'Invoice / Geo Baseline'
+        leftValue = 'Unusual Inventory Profile'
+        rightValue = 'Location Baseline'
       } else if (flag.flag.toLowerCase().includes('geo') || flag.flag.toLowerCase().includes('address')) {
-        category = 'Geo Conflict'
+        category = 'Geo / GPS Audit'
         proTip = [
-          'Check if the GPS coordinates were spoofed during capture.',
-          'Ask for a utility bill matching the exact shop location.',
-          'Verify if a new market area has opened nearby recently.'
+          'Confirm GPS exif coordinates match claimed shop pin.',
+          'Verify utility bill or shop license address.',
         ]
-        leftLabel = 'GPS Coordinates'
-        rightLabel = 'Registered Address / OSM Data'
-        logic = `The GPS coordinates from the photo do not match the registered address or show an impossible distance traveled between captures.`
+        leftLabel = 'EXIF GPS Signal'
+        rightLabel = 'Submitted Coordinates'
       }
 
+      seenTitles.add(flag.flag.toLowerCase())
       flashcards.push({
         id: `fc-${idCounter++}`,
         title: flag.flag,
         category,
-        severity: 'high',
+        severity: flag.severity,
         detectedSignal: { label: leftLabel, value: leftValue, imageSrc: defaultImg },
         conflictingReality: { label: rightLabel, value: rightValue },
         logicBreakdown: logic,
-        proTip
+        proTip,
       })
     }
   })
 
-  // Process string fraud flags (treating as high severity metadata/identity issues)
+  // Process actual critical fraud / reconciliation flags (never benign informational strings)
   result.fraud_flags?.forEach(flag => {
-    let category = 'Identity / Metadata'
-    let proTip = ['Verify the authenticity of the uploaded documents.']
-    if (flag.toLowerCase().includes('duplicate')) {
-      proTip = ['Check if these photos were submitted for a previous loan application.']
-    } else if (flag.toLowerCase().includes('metadata')) {
-      proTip = ['Ask the field agent why EXIF data was stripped.', 'Request a live photo capture via the secure app.']
+    if (isBenignFlag(flag)) return
+    const title = flag.replace(/_/g, ' ').toUpperCase()
+    if (seenTitles.has(title.toLowerCase())) return
+    seenTitles.add(title.toLowerCase())
+
+    const low = flag.toLowerCase()
+    let category = 'Document & Integrity'
+    let severity: 'high' | 'medium' = 'high'
+    let proTip = ['Verify submitted shop photos and financial records before disbursal.']
+
+    if (low.includes('duplicate') || low.includes('cross_broker')) {
+      category = 'Duplicate Evidence'
+      proTip = ['Check image fingerprint match across prior merchant/broker submissions.']
+    } else if (low.includes('payment_bill_date_mismatch')) {
+      category = 'Payment Reconciliation'
+      proTip = ['Confirm why supplier bill date differs from UPI/bank payment receipt date.']
+    } else if (low.includes('bank_vs_vision')) {
+      category = 'Cash-Flow Divergence'
+      severity = 'medium'
+      proTip = ['Compare bank inflows against estimated inventory turnover (>3x gap detected).']
+    } else if (low.includes('metadata') || low.includes('stale') || low.includes('screenshot')) {
+      category = 'EXIF / Provenance'
+      severity = low.includes('stale') || low.includes('spoof') || low.includes('internet') ? 'high' : 'medium'
+      proTip = ['Capture fresh live photos inside camera app without screenshot re-encoding.']
     }
 
     flashcards.push({
       id: `fc-${idCounter++}`,
-      title: flag.replace(/_/g, ' ').toUpperCase(),
+      title,
       category,
-      severity: 'high',
-      detectedSignal: { label: 'Metadata Analysis', value: 'Suspicious Artifacts', imageSrc: defaultImg },
-      conflictingReality: { label: 'System Policy', value: 'Original Metadata Required' },
-      logicBreakdown: `System flagged: ${flag}. This suggests potential manipulation of the submitted evidence.`,
-      proTip
+      severity,
+      detectedSignal: { label: 'Automated Signal', value: flag, imageSrc: defaultImg },
+      conflictingReality: { label: 'Underwriting Policy', value: 'Consistent Verified Evidence' },
+      logicBreakdown: `System raised ${flag} during multi-layer fraud, provenance, and document checks.`,
+      proTip,
     })
   })
 
@@ -94,26 +119,38 @@ export default function Home() {
   const [storePhotos, setStorePhotos] = useState<UploadedFile[]>([])
   const [bankStatement, setBankStatement] = useState<File | null>(null)
   const [supplierBill, setSupplierBill] = useState<UploadedFile | null>(null)
+  const [paymentReceipt, setPaymentReceipt] = useState<UploadedFile | null>(null)
   const [shopVideo, setShopVideo] = useState<File | null>(null)
   const [inventoryDays, setInventoryDays] = useState(15)
   const [receivableDays, setReceivableDays] = useState(3)
   const [payableDays, setPayableDays] = useState(10)
   const [lat, setLat] = useState('')
   const [lon, setLon] = useState('')
+  const [activeApiKey, setActiveApiKey] = useState('')
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [errorStatus, setErrorStatus] = useState<number | null>(null)
+  const [errorDetail, setErrorDetail] = useState<GatekeeperRejectionDetail | null>(null)
   const [result, setResult] = useState<PredictionResponse | null>(null)
   const [showFlashcards, setShowFlashcards] = useState(false)
   const [flashcardsData, setFlashcardsData] = useState<FlashcardData[]>([])
+
+  useEffect(() => {
+    setActiveApiKey(loadB2BCredentials().apiKey)
+  }, [])
 
   const canSubmit = storePhotos.length >= 3
 
   const handleSubmit = async () => {
     setError(null)
+    setErrorStatus(null)
+    setErrorDetail(null)
     const validation = validateFiles(storePhotos.map(p => p.file), bankStatement, supplierBill?.file || null)
     if (!validation.valid) { setError(validation.error || 'Validation failed'); return }
     setLoading(true)
     try {
+      const creds = loadB2BCredentials()
+      setActiveApiKey(creds.apiKey)
       const res = await submitPrediction(
         storePhotos.map(p => p.file),
         bankStatement,
@@ -124,29 +161,38 @@ export default function Home() {
         inventoryDays,
         receivableDays,
         payableDays,
+        {
+          paymentReceipt: paymentReceipt?.file || null,
+          apiKey: creds.apiKey || null,
+        }
       )
       saveAssessment(res)
       setResult(res)
-      
-      // Generate flashcards and show modal if high-severity flags exist
+
       const cards = generateFlashcards(res, storePhotos)
-      if (cards.length > 0) {
-        setFlashcardsData(cards)
+      setFlashcardsData(cards)
+      if (cards.some(c => c.severity === 'high')) {
         setShowFlashcards(true)
       }
 
       setTimeout(() => document.getElementById('results')?.scrollIntoView({ behavior: 'smooth' }), 100)
     } catch (err: any) {
-      setError(err.message || 'Failed to process request')
+      if (err instanceof ApiRequestError) {
+        setErrorStatus(err.status)
+        setErrorDetail(err.detail)
+        setError(err.message)
+      } else {
+        setError(err.message || 'Failed to process request')
+      }
     } finally {
       setLoading(false)
     }
   }
 
   const handleReset = () => {
-    setStorePhotos([]); setBankStatement(null); setSupplierBill(null); setShopVideo(null)
+    setStorePhotos([]); setBankStatement(null); setSupplierBill(null); setPaymentReceipt(null); setShopVideo(null)
     setInventoryDays(15); setReceivableDays(3); setPayableDays(10)
-    setLat(''); setLon(''); setResult(null); setError(null)
+    setLat(''); setLon(''); setResult(null); setError(null); setErrorStatus(null); setErrorDetail(null); setFlashcardsData([])
   }
 
   return (
@@ -159,12 +205,13 @@ export default function Home() {
             storePhotos={storePhotos} setStorePhotos={setStorePhotos}
             bankStatement={bankStatement} setBankStatement={setBankStatement}
             supplierBill={supplierBill} setSupplierBill={setSupplierBill}
+            paymentReceipt={paymentReceipt} setPaymentReceipt={setPaymentReceipt}
             shopVideo={shopVideo} setShopVideo={setShopVideo}
             inventoryDays={inventoryDays} setInventoryDays={setInventoryDays}
             receivableDays={receivableDays} setReceivableDays={setReceivableDays}
             payableDays={payableDays} setPayableDays={setPayableDays}
             showFraudSummary={!!result}
-            duplicateDetected={result?.fraud_flags?.some(flag => flag.toLowerCase().includes('duplicate')) ?? false}
+            duplicateDetected={Boolean(result?.duplicate_detected || result?.fraud_flags?.some(flag => flag.toLowerCase().includes('duplicate')))}
             hasMetadataWarning={result?.fraud_flags?.some(flag => flag.toLowerCase().includes('metadata_stripped_suspicious')) ?? false}
             lat={lat} setLat={setLat} lon={lon} setLon={setLon}
           />
@@ -222,18 +269,62 @@ export default function Home() {
             </div>
           </div>
 
-          {/* Error */}
+          {/* Error / Structured 422 Gatekeeper Rejection */}
           {error && (
-            <div className="card-red p-4 flex items-start gap-3 fade-up">
-              <svg className="w-5 h-5 text-red-400 mt-0.5 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 8v4m0 4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
-              </svg>
-              <div>
-                <p className="text-sm font-bold text-red-300">Error</p>
-                <p className="text-sm text-red-400/80 mt-0.5">{error}</p>
+            <div className={`p-4 space-y-3 fade-up rounded-xl border ${errorStatus === 422 ? 'bg-amber-500/[0.08] border-amber-500/35' : 'card-red'}`}>
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-start gap-3">
+                  <svg className={`w-5 h-5 mt-0.5 flex-shrink-0 ${errorStatus === 422 ? 'text-amber-400' : 'text-red-400'}`} fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 8v4m0 4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
+                  </svg>
+                  <div>
+                    <p className={`text-sm font-bold ${errorStatus === 422 ? 'text-amber-300' : 'text-red-300'}`}>
+                      {errorStatus === 422 ? 'Stage-1 Gatekeeper Rejected Upload (HTTP 422)' : 'Assessment Error'}
+                    </p>
+                    <p className={`text-sm mt-0.5 ${errorStatus === 422 ? 'text-amber-200/80' : 'text-red-400/80'}`}>{error}</p>
+                  </div>
+                </div>
+                {errorStatus && (
+                  <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded bg-black/30 border border-white/10 text-slate-300">
+                    HTTP {errorStatus}
+                  </span>
+                )}
               </div>
+              {errorDetail?.reason_codes && errorDetail.reason_codes.length > 0 && (
+                <div className="flex flex-wrap gap-1.5 pl-8">
+                  {errorDetail.reason_codes.map(code => (
+                    <span key={code} className="text-[10px] font-mono font-bold px-2 py-0.5 rounded bg-red-500/15 border border-red-500/30 text-red-300">
+                      {code}
+                    </span>
+                  ))}
+                </div>
+              )}
+              {errorDetail?.per_image && errorDetail.per_image.length > 0 && (
+                <div className="pl-8 space-y-1">
+                  {errorDetail.per_image.filter(p => p.passed === false).map((p, idx) => (
+                    <p key={idx} className="text-xs text-slate-300 mono">
+                      • {p.file?.split(/[/\\]/).pop()}: {(p.reason_codes || []).join(', ')}
+                    </p>
+                  ))}
+                </div>
+              )}
             </div>
           )}
+
+          {/* B2B API Key routing indicator */}
+          <div className="flex items-center justify-between text-[11px] px-1 text-slate-500">
+            <span>
+              Pipeline target:{' '}
+              <span className="mono font-semibold text-slate-300">
+                {activeApiKey ? '/v1/assessments (Persisted DB)' : '/predict (Session Only)'}
+              </span>
+            </span>
+            {activeApiKey && (
+              <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-teal-500/10 border border-teal-500/25 text-teal-400">
+                Key: {activeApiKey.slice(0, 14)}…
+              </span>
+            )}
+          </div>
 
           {/* Loading skeleton */}
           {loading && (
@@ -276,7 +367,7 @@ export default function Home() {
           {/* Results */}
           {result && !loading && (
             <div id="results" className="fade-up">
-              <ResultsPanel result={result} />
+              <ResultsPanel result={result} apiKey={activeApiKey || null} />
             </div>
           )}
 
@@ -338,6 +429,8 @@ export default function Home() {
                 locationTier={result.location_tier}
                 geoMultiplier={result.geo_multiplier}
                 confidenceScore={result.confidence_score}
+                trustScore={result.trust_score}
+                reasonCodes={result.reason_codes}
                 visionFeatures={result.vision_features}
                 riskFlags={result.risk_flags}
               />

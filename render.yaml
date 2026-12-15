@@ -1,0 +1,41 @@
+databases:
+  - name: kiranaflow-db
+    plan: free
+    databaseName: kiranaflow
+    user: kiranaflow
+
+services:
+  - type: web
+    name: kiranaflow-api
+    runtime: docker
+    rootDir: backend
+    dockerfilePath: ./Dockerfile
+    plan: starter
+    healthCheckPath: /health/ready
+    envVars:
+      - key: ENVIRONMENT
+        value: production
+      - key: DATABASE_URL
+        fromDatabase:
+          name: kiranaflow-db
+          property: connectionString
+      - key: KIRANAFLOW_ADMIN_TOKEN
+        generateValue: true
+      - key: KIRANAFLOW_MASTER_KEY
+        generateValue: true
+      - key: DPDP_MEDIA_TTL_SECONDS
+        value: "3600"
+
+  - type: web
+    name: kiranaflow-web
+    runtime: node
+    rootDir: frontend
+    plan: free
+    buildCommand: npm ci && npm run build
+    startCommand: npm run start -- -p $PORT
+    envVars:
+      - key: NEXT_PUBLIC_API_URL
+        fromService:
+          type: web
+          name: kiranaflow-api
+          property: hostport
