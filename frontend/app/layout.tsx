@@ -1,11 +1,8 @@
 import type { Metadata } from 'next'
-import { Inter } from 'next/font/google'
 import './globals.css'
 import 'leaflet/dist/leaflet.css'
 import Navigation from '@/components/Navigation'
 import HeaderClient from '@/components/HeaderClient'
-
-const inter = Inter({ subsets: ['latin'], weight: ['400', '500', '600', '700'] })
 
 export const metadata: Metadata = {
   title: 'KiranaFlow AI — Underwriting Workstation',
@@ -29,7 +26,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
           })();
         `}} />
       </head>
-      <body className={inter.className}>
+      <body className="font-sans antialiased">
 
         {/* ── Header ── */}
         <header

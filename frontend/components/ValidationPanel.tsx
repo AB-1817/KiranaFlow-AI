@@ -7,6 +7,8 @@ interface Props {
   locationTier: string
   geoMultiplier: number
   confidenceScore: number
+  trustScore?: number
+  reasonCodes?: string[]
   visionFeatures?: VisionFeatures
   riskFlags?: RiskFlag[]
 }
@@ -56,7 +58,7 @@ const flagIcons: Record<string, React.ReactNode> = {
 }
 
 export default function ValidationPanel({
-  fraudFlags, locationTier, geoMultiplier, confidenceScore, visionFeatures, riskFlags,
+  fraudFlags, locationTier, geoMultiplier, confidenceScore, trustScore, reasonCodes, visionFeatures, riskFlags,
 }: Props) {
   const flags = riskFlags ?? []
   const highCount   = flags.filter(f => f.severity === 'high').length
@@ -116,6 +118,28 @@ export default function ValidationPanel({
           <p className="text-sm font-bold text-teal-400">{geoMultiplier.toFixed(2)}×</p>
         </div>
       </div>
+
+      {typeof trustScore === 'number' && (
+        <div className="bg-white/[0.03] rounded-xl p-3 border border-white/[0.06] flex items-center justify-between">
+          <span className="label">Trust Score</span>
+          <span className={`text-sm font-bold mono ${trustScore >= 0.7 ? 'text-emerald-400' : trustScore >= 0.45 ? 'text-amber-400' : 'text-red-400'}`}>
+            {(trustScore * 100).toFixed(0)}%
+          </span>
+        </div>
+      )}
+
+      {reasonCodes && reasonCodes.length > 0 && (
+        <div>
+          <p className="label mb-2">Reason Codes</p>
+          <div className="flex flex-wrap gap-1.5">
+            {reasonCodes.map(code => (
+              <span key={code} className="text-[10px] font-mono font-bold px-2 py-0.5 rounded bg-red-500/10 border border-red-500/25 text-red-300">
+                {code}
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Risk flags with colorized source badges */}
       {flags.length > 0 && (

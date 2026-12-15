@@ -4,64 +4,79 @@ Remote cash-flow underwriting for Kirana stores via Vision + Geo Intelligence.
 
 Run with:
     uvicorn api:app --reload --host 0.0.0.0 --port 8000
-
-The /predict endpoint drives the frontend Underwriting Workstation.
 """
 
-import os
-import uuid
-import shutil
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
 import logging
+import re
+import shutil
+import time
+import uuid
 from pathlib import Path
-from typing import List, Optional, Any, Dict
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import uvicorn
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
-
+from fastapi.responses import JSONResponse, StreamingResponse
 from PIL import Image
-import io
+from pydantic import BaseModel, Field
+from sqlalchemy import text
 
-# ── Optional dependencies with graceful fallback ──────────────────────────────
+from assessment_service import purge_expired_media_artifacts
+from calibration import apply_dynamic_confidence_calibration
+from db import get_engine, get_session_factory, init_db
+from routers_v1 import router as v1_router
+
 try:
-    import PyPDF2
-    PDF_AVAILABLE = True
-except ImportError:
-    PyPDF2 = None
-    PDF_AVAILABLE = False
+    from bank_parser import PDFPLUMBER_AVAILABLE, parse_bank_statement_pdf
+    BANK_PARSER_AVAILABLE = True
+except Exception as _e:
+    PDFPLUMBER_AVAILABLE = False
+    parse_bank_statement_pdf = None  # type: ignore
+    BANK_PARSER_AVAILABLE = False
+    logging.getLogger("kiranaflow.api").warning(f"bank_parser unavailable: {_e}")
 
-# ── Geo engine (full OSM + census) ───────────────────────────────────────────
 try:
     from geoutils import build_geo_feature_bundle, geo_intelligence
     GEO_AVAILABLE = True
 except Exception as _e:
     build_geo_feature_bundle = None  # type: ignore
-    geo_intelligence = None
+    geo_intelligence = None  # type: ignore
     GEO_AVAILABLE = False
     logging.getLogger("kiranaflow.api").warning(f"geoutils unavailable: {_e}")
 
-# ── Fraud engine ──────────────────────────────────────────────────────────────
 try:
-    from fraudengine import fraud_detector, verify_stock_authenticity, check_for_duplicates, generate_image_fingerprint
+    from fraudengine import (
+        audit_batch_duplicates,
+        fraud_detector,
+        run_truth_layer,
+    )
     FRAUD_AVAILABLE = True
 except Exception as _e:
     fraud_detector = None  # type: ignore
-    verify_stock_authenticity = None  # type: ignore
-    check_for_duplicates = None  # type: ignore
-    generate_image_fingerprint = None  # type: ignore
+    audit_batch_duplicates = None  # type: ignore
+    run_truth_layer = None  # type: ignore
     FRAUD_AVAILABLE = False
     logging.getLogger("kiranaflow.api").warning(f"fraudengine unavailable: {_e}")
 
-# ── OCR processor ─────────────────────────────────────────────────────────────
 try:
-    from ocr_processor import process_supplier_bill as _ocr_process_bill
+    from ocr_processor import (
+        is_ocr_ready,
+        process_payment_receipt as _ocr_process_receipt,
+        process_supplier_bill as _ocr_process_bill,
+        reconcile_bill_and_payment,
+    )
     OCR_AVAILABLE = True
 except Exception:
+    is_ocr_ready = None  # type: ignore
     _ocr_process_bill = None  # type: ignore
+    _ocr_process_receipt = None  # type: ignore
+    reconcile_bill_and_payment = None  # type: ignore
     OCR_AVAILABLE = False
 
-# ── Metadata auditor (EXIF GPS) ───────────────────────────────────────────────
 try:
     from metadata_auditor import audit_image_batch
     AUDITOR_AVAILABLE = True
@@ -69,41 +84,70 @@ except Exception:
     audit_image_batch = None  # type: ignore
     AUDITOR_AVAILABLE = False
 
-# ── Fusion engine (kirana_model.pkl + CCC) ────────────────────────────────────
 try:
-    from fusion_engine import load_pkl_model, assemble_underwriting_output, assemble_from_heuristics
+    from fusion_engine import (
+        assemble_from_heuristics,
+        assemble_underwriting_output,
+        compute_real_shap,
+        load_pkl_model,
+    )
     FUSION_AVAILABLE = True
 except Exception as _e:
     load_pkl_model = None  # type: ignore
     assemble_underwriting_output = None  # type: ignore
     assemble_from_heuristics = None  # type: ignore
+    compute_real_shap = None  # type: ignore
     FUSION_AVAILABLE = False
     logging.getLogger("kiranaflow.api").warning(f"fusion_engine unavailable: {_e}")
 
-# ── Vision module (YOLO) ──────────────────────────────────────────────────────
-from vision import extract_vision_features, load_model, MODEL_PATH, BACKEND_DIR
+from gatekeeper import (
+    evaluate_single_image,
+    get_gatekeeper_status,
+    precheck_batch_integrity,
+    validate_store_batch,
+)
+from vision import (
+    BACKEND_DIR,
+    YOLO_AVAILABLE,
+    VisionInferenceError,
+    VisionUnavailableError,
+    _resolve_model_path,
+    extract_vision_features,
+    get_vision_runtime,
+    verify_shop_video,
+)
 
-# ── Paths ─────────────────────────────────────────────────────────────────────
 TEMP_UPLOADS_DIR = BACKEND_DIR / "temp_uploads"
 TEMP_UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+REPORT_THUMBS_DIR = TEMP_UPLOADS_DIR / "_report_thumbs"
+REPORT_THUMBS_DIR.mkdir(parents=True, exist_ok=True)
+THUMB_TTL_SECONDS = 3600
 
-# ── Logging ───────────────────────────────────────────────────────────────────
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(name)s | %(levelname)s | %(message)s",
 )
 logger = logging.getLogger("kiranaflow.api")
 
-# ── FastAPI app ───────────────────────────────────────────────────────────────
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    logger.info("KiranaFlow AI backend starting up...")
+    init_db()
+    purge_expired_media_artifacts(TEMP_UPLOADS_DIR, REPORT_THUMBS_DIR)
+    logger.info("SQLAlchemy schema verified & DPDP TTL sweep complete.")
+    yield
+
+
 app = FastAPI(
     title="KiranaFlow AI API",
-    version="2.0.0",
+    version="2.1.0",
     description=(
         "Remote cash-flow underwriting for Kirana stores. "
-        "Powered by YOLOv8 computer vision + geo intelligence."
+        "Powered by YOLOv8 computer vision, Stage-1 domain gatekeeper, and geo intelligence."
     ),
     docs_url="/docs",
     redoc_url="/redoc",
+    lifespan=lifespan,
 )
 
 app.add_middleware(
@@ -113,6 +157,8 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.include_router(v1_router)
+
 
 # ── Pydantic response models ──────────────────────────────────────────────────
 
@@ -123,20 +169,21 @@ class PerImageResult(BaseModel):
     confidence_mean: float
     image_width: int
     image_height: int
+    class_ids: List[int] = Field(default_factory=list)
 
 
 class VisionFeatures(BaseModel):
-    # Primary underwriting signals
     total_product_detections: int
     shelf_density_index: float
-    inventory_value_proxy: int       # ₹ estimate
+    inventory_value_proxy: int
     sku_diversity_proxy: int
     refill_signal_proxy: str
     images_analyzed: int
-    demo_mode: bool
+    demo_mode: bool = False
+    calibration_note: str = "uncalibrated_unit_proxy_120_inr"
+    category_value_breakdown: Dict[str, Any] = Field(default_factory=dict)
     per_image: List[PerImageResult]
-
-    # Legacy-compatible fields (keeps existing frontend schema working)
+    # Legacy-compatible fields
     total_products_detected: int
     total_bbox_area: int
     total_image_area: int
@@ -148,6 +195,8 @@ class VisionFeatures(BaseModel):
 class ShapContribution(BaseModel):
     feature: str
     value: float
+    raw_feature: Optional[str] = None
+    shap_inr: Optional[float] = None
 
 
 class GeoFeatures(BaseModel):
@@ -157,6 +206,13 @@ class GeoFeatures(BaseModel):
     competition_density: float
     latitude: Optional[float] = None
     longitude: Optional[float] = None
+    geo_source: str = "fallback"
+    demand_score: float = 0.0
+    population_density: float = 0.0
+    node_density: float = 0.0
+    poi_count: float = 0.0
+    data_confidence: str = "low"
+    city_name: Optional[str] = None
 
 
 class RiskFlag(BaseModel):
@@ -181,10 +237,12 @@ class PredictionResponse(BaseModel):
     monthly_revenue_range: List[int]
     monthly_income_range: List[int]
     safe_loan_band: str
+    recommended_loan_amount: int = 0
     confidence_score: float
-    ccc_tier: str                   # e.g. "fast", "healthy", "slow", "N/A"
-    ccc_value: float                # raw CCC in days
-    
+    trust_score: float = 1.0
+    ccc_tier: str
+    ccc_value: float
+
     session_id: Optional[str] = None
     inventory_days: Optional[float] = None
     receivable_days: Optional[float] = None
@@ -194,13 +252,13 @@ class PredictionResponse(BaseModel):
     location_tier: str
     geo_multiplier: float
 
-    # Status
+    # Status & decisioning
+    decision_status: str = "MANUAL_REVIEW"
+    reason_codes: List[str] = Field(default_factory=list)
     fraud_status: str
     review_route: str
-    fraud_flags: List[str]          # legacy compat
-
-    # Fraud / EXIF detail
-    exif_flags: List[str]           # e.g. ["metadata_stripped_suspicious"]
+    fraud_flags: List[str]
+    exif_flags: List[str]
     duplicate_detected: bool
 
     # Structured data
@@ -209,28 +267,89 @@ class PredictionResponse(BaseModel):
     shap_contributions: List[ShapContribution]
     risk_flags: List[RiskFlag]
     raw_metadata: RawMetadata
+    video_analysis: Optional[Dict[str, Any]] = None
+    bank_analysis: Optional[Dict[str, Any]] = None
+    payment_reconciliation: Optional[Dict[str, Any]] = None
+    data_provenance: Dict[str, Any] = Field(default_factory=dict)
 
 
-# ── Startup event: pre-load YOLO model ───────────────────────────────────────
+# ── Endpoints ─────────────────────────────────────────────────────────────────
 
-@app.on_event("startup")
-async def startup_event():
-    logger.info("KiranaFlow AI backend starting up...")
-    logger.info("Skipping eager YOLO loading to prevent Render port scan timeout.")
-    # Models will be lazily loaded on the first API request!
+
+@app.get("/")
+async def root():
+    return {
+        "service": "KiranaFlow AI API",
+        "version": "2.1.0",
+        "status": "running",
+        "docs": "/docs",
+    }
+
 
 @app.get("/health")
-async def health_check():
+async def health():
+    """Real system health check (single canonical /health route)."""
+    from vision import _yolo_model
+    model_path = _resolve_model_path()
+    pkl_ready = False
+    if FUSION_AVAILABLE and load_pkl_model is not None:
+        pkl_ready = load_pkl_model() is not None
+    ocr_ready = bool(OCR_AVAILABLE and is_ocr_ready is not None and is_ocr_ready())
+    pdf_ready = bool(BANK_PARSER_AVAILABLE and PDFPLUMBER_AVAILABLE)
+    core_ok = (model_path is not None) and YOLO_AVAILABLE and pkl_ready and GEO_AVAILABLE and FUSION_AVAILABLE
     return {
-        "model_loaded": True,  # Lazily loaded but available
-        "pkl_model_loaded": FUSION_AVAILABLE,
+        "status": "healthy" if core_ok else "degraded",
+        "yolo_available": YOLO_AVAILABLE,
+        "vision_runtime": get_vision_runtime(),
+        "model_loaded": _yolo_model is not None,
+        "model_file_present": model_path is not None,
+        "model_path": str(model_path) if model_path else None,
+        "pkl_model_loaded": pkl_ready,
         "geo_available": GEO_AVAILABLE,
         "fraud_available": FRAUD_AVAILABLE,
-        "ocr_available": OCR_AVAILABLE,
+        "ocr_available": ocr_ready,
+        "ocr_module_loaded": OCR_AVAILABLE,
         "auditor_available": AUDITOR_AVAILABLE,
         "fusion_available": FUSION_AVAILABLE,
-        "pdf_available": PDF_AVAILABLE,
+        "bank_parser_available": BANK_PARSER_AVAILABLE,
+        "pdf_available": pdf_ready,
+        "gatekeeper": get_gatekeeper_status(),
     }
+
+
+@app.get("/health/live")
+async def health_live():
+    """Lightweight liveness probe for container orchestrators."""
+    return {"status": "alive", "service": "KiranaFlow AI API", "version": "2.1.0"}
+
+
+@app.get("/health/ready")
+async def health_ready():
+    """Strict readiness probe verifying ML models + database connectivity (503 when not ready)."""
+    model_path = _resolve_model_path()
+    pkl_ready = bool(FUSION_AVAILABLE and load_pkl_model is not None and load_pkl_model() is not None)
+    db_ok = False
+    db_error = None
+    try:
+        eng = get_engine()
+        with eng.connect() as conn:
+            conn.execute(text("SELECT 1"))
+        db_ok = True
+    except Exception as exc:
+        db_error = str(exc)
+
+    ready = bool((model_path is not None) and YOLO_AVAILABLE and pkl_ready and GEO_AVAILABLE and FUSION_AVAILABLE and db_ok)
+    payload = {
+        "ready": ready,
+        "database": "ok" if db_ok else f"error: {db_error}",
+        "vision_runtime": get_vision_runtime(),
+        "model_path": str(model_path) if model_path else None,
+        "pkl_model_loaded": pkl_ready,
+        "geo_available": GEO_AVAILABLE,
+        "fusion_available": FUSION_AVAILABLE,
+        "gatekeeper": get_gatekeeper_status(),
+    }
+    return JSONResponse(status_code=200 if ready else 503, content=payload)
 
 
 # ── Utility functions ─────────────────────────────────────────────────────────
@@ -243,8 +362,26 @@ def _save_upload(upload: UploadFile, dest: Path) -> Path:
     return dest
 
 
+def _save_report_thumbnail(src_image_path: str, session_id: str) -> None:
+    """Save a small storefront thumbnail for /generate_report and purge stale thumbnails."""
+    now = time.time()
+    for p in REPORT_THUMBS_DIR.glob("*.jpg"):
+        try:
+            if now - p.stat().st_mtime > THUMB_TTL_SECONDS:
+                p.unlink(missing_ok=True)
+        except Exception:
+            pass
+    try:
+        with Image.open(src_image_path) as im:
+            thumb = im.convert("RGB")
+            thumb.thumbnail((512, 512))
+            thumb.save(REPORT_THUMBS_DIR / f"{session_id}.jpg", format="JPEG", quality=85)
+    except Exception as e:
+        logger.debug(f"[{session_id}] Could not create report thumbnail: {e}")
+
+
 def _get_geo_data(lat: Optional[float], lon: Optional[float], city_name: Optional[str] = None) -> Dict[str, Any]:
-    """Return full geo feature bundle using the real geo engine."""
+    """Return geo feature bundle with fallback provenance tagging."""
     if GEO_AVAILABLE and build_geo_feature_bundle is not None and lat is not None and lon is not None:
         try:
             bundle = build_geo_feature_bundle(
@@ -253,13 +390,13 @@ def _get_geo_data(lat: Optional[float], lon: Optional[float], city_name: Optiona
                 city_name=city_name,
                 use_live_osm=True,
                 fast_live_mode=True,
-                radius=300,
+                radius_m=500,
             )
+            bundle.setdefault("geo_source", bundle.get("osm_mode_used", "live"))
             return bundle
         except Exception as e:
             logger.warning(f"Geo bundle failed: {e}")
 
-    # Fallback: metro bounding-box heuristic
     if lat is not None and lon is not None:
         METRO_BOXES = [
             (28.4, 76.8, 28.9, 77.4, "delhi"),
@@ -273,26 +410,61 @@ def _get_geo_data(lat: Optional[float], lon: Optional[float], city_name: Optiona
         for min_lat, min_lon, max_lat, max_lon, city in METRO_BOXES:
             if min_lat <= lat <= max_lat and min_lon <= lon <= max_lon:
                 return {
-                    "location_tier": "high", "location_multiplier": 1.15, "geo_multiplier": 1.15,
-                    "area_type": "metro", "population_density": 10000.0,
-                    "city_name": city, "demand_score": 0.75,
+                    "location_tier": "high",
+                    "location_multiplier": 1.15,
+                    "geo_multiplier": 1.15,
+                    "area_type": "metro",
+                    "population_density": 10000.0,
+                    "node_density": 0.0,
+                    "poi_count": 0.0,
+                    "competition_density": 0.0,
+                    "city_name": city,
+                    "demand_score": 0.75,
+                    "data_confidence": "low",
+                    "geo_source": "fallback",
                 }
         return {
-            "location_tier": "medium", "location_multiplier": 1.00, "geo_multiplier": 1.00,
-            "area_type": "urban", "population_density": 5000.0,
-            "city_name": city_name, "demand_score": 0.45,
+            "location_tier": "medium",
+            "location_multiplier": 1.00,
+            "geo_multiplier": 1.00,
+            "area_type": "urban",
+            "population_density": 5000.0,
+            "node_density": 0.0,
+            "poi_count": 0.0,
+            "competition_density": 0.0,
+            "city_name": city_name,
+            "demand_score": 0.45,
+            "data_confidence": "low",
+            "geo_source": "fallback",
         }
 
     return {
-        "location_tier": "medium", "location_multiplier": 1.00, "geo_multiplier": 1.00,
-        "area_type": "unknown", "population_density": 1000.0,
-        "city_name": None, "demand_score": 0.30,
+        "location_tier": "medium",
+        "location_multiplier": 1.00,
+        "geo_multiplier": 1.00,
+        "area_type": "unknown",
+        "population_density": 1000.0,
+        "node_density": 0.0,
+        "poi_count": 0.0,
+        "competition_density": 0.0,
+        "city_name": None,
+        "demand_score": 0.30,
+        "data_confidence": "low",
+        "geo_source": "fallback",
     }
 
 
-def _get_fraud_flags(vision: Dict, bank_parsed: bool, bill_parsed: bool, inventory_days: Optional[float] = None) -> List[str]:
-    """Run fraud checks with fallback."""
-    flags = []
+def _get_fraud_flags(
+    vision: Dict[str, Any],
+    geo_data: Dict[str, Any],
+    bank_parsed: bool,
+    bill_parsed: bool,
+    bill_total_amount: Optional[float],
+    inventory_days: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Run fraud checks and return structured flags + stock trust score."""
+    flags: List[str] = []
+    stock_trust = 1.0
 
     if FRAUD_AVAILABLE and fraud_detector is not None:
         try:
@@ -300,50 +472,56 @@ def _get_fraud_flags(vision: Dict, bank_parsed: bool, bill_parsed: bool, invento
                 "vision_features": vision,
                 "bank_parsed": bank_parsed,
                 "bill_parsed": bill_parsed,
+                "bill_total_amount": bill_total_amount,
+                "population_density": geo_data.get("population_density", 1000.0),
+                "node_density": geo_data.get("node_density", 500.0),
+                "competition_density": geo_data.get("competition_density", 50.0),
             })
-            if result.get("is_suspicious"):
-                flags.extend(result.get("flags", []))
+            flags.extend(result.get("flags", []))
+            stock_trust = float(result.get("confidence", 1.0))
         except Exception as e:
             logger.warning(f"Fraud engine failed: {e}")
             flags.append("Fraud check incomplete — manual review recommended")
+            stock_trust = 0.70
 
-    # Rule-based cross-checks
-    density = vision.get("shelf_density_index", 0)
-    detections = vision.get("total_product_detections", 0)
+    density = float(vision.get("shelf_density_index", 0.0))
+    detections = int(vision.get("total_product_detections", 0))
 
     if density > 0.85:
         flags.append("Unusually high shelf density — possible staging")
+        stock_trust = min(stock_trust, 0.55)
     if detections > 500:
         flags.append("Product count outlier — verify store size")
     if density < 0.15 and inventory_days is not None and inventory_days > 15:
         flags.append("Visual Contradiction: Empty shelves but high claimed inventory days")
-    if not bank_parsed:
+        stock_trust = min(stock_trust, 0.60)
+    if not bank_parsed and "Bank statement parsing incomplete" not in flags:
         flags.append("Bank statement parsing incomplete")
-    if not bill_parsed:
+    if not bill_parsed and "Supplier bill value unverified" not in flags:
         flags.append("Supplier bill value unverified")
 
-    return flags if flags else ["No fraud indicators detected"]
+    return {"flags": list(dict.fromkeys(flags)), "stock_trust": stock_trust}
 
 
 def _build_shap_contributions(
-    vision: Dict,
+    vision: Dict[str, Any],
     geo_multiplier: float,
-    bank_parsed: bool,
     bill_parsed: bool,
     fraud_flags: List[str],
 ) -> List[Dict[str, Any]]:
-    """
-    Build interpretable feature contributions for the explainability panel.
-    Values are normalised to approx 0–0.4 range (positive) or 0 to -0.1 (penalty).
-    """
-    density = vision.get("shelf_density_index", 0.2)
-    detections = vision.get("total_product_detections", 100)
+    """Heuristic feature contributions (Phase 2 upgrades this to real TreeExplainer)."""
+    density = float(vision.get("shelf_density_index", 0.0))
+    detections = float(vision.get("total_product_detections", 0))
 
     shelf_contribution = round(min(density * 1.2, 0.40), 3)
     sku_contribution = round(min((detections / 300) * 0.30, 0.30), 3)
     supplier_contribution = 0.10 if bill_parsed else 0.03
     geo_contribution = round((geo_multiplier - 1.0) * 0.5 + 0.15, 3)
-    penalty = round(-0.06 if len([f for f in fraud_flags if "No fraud" not in f]) > 1 else 0.02, 3)
+    active_critical = len([
+        f for f in fraud_flags
+        if "no fraud" not in f.lower() and "incomplete" not in f.lower() and "unverified" not in f.lower()
+    ])
+    penalty = round(-0.08 * active_critical if active_critical > 0 else 0.02, 3)
 
     return [
         {"feature": "Shelf Density", "value": shelf_contribution},
@@ -352,113 +530,6 @@ def _build_shap_contributions(
         {"feature": "Geo Multiplier", "value": geo_contribution},
         {"feature": "Confidence Adjustment", "value": penalty},
     ]
-
-
-def _derive_financials(
-    vision: Dict,
-    geo_data: Dict,
-    bank_parsed: bool,
-    bill_parsed: bool,
-    ocr_bill_amount: Optional[float] = None,
-    inventory_days: Optional[float] = None,
-    receivable_days: Optional[float] = None,
-    payable_days: Optional[float] = None,
-) -> Dict[str, Any]:
-    """
-    Derive revenue, cash flow, loan band, and confidence.
-    Uses the trained kirana_model.pkl via fusion_engine when available;
-    falls back to rule-based heuristics otherwise.
-    """
-    geo_multiplier = float(geo_data.get("location_multiplier", geo_data.get("geo_multiplier", 1.0)))
-
-    # Try real ML model first
-    if FUSION_AVAILABLE and load_pkl_model is not None and assemble_underwriting_output is not None:
-        pkl_model = load_pkl_model()
-        if pkl_model is not None:
-            try:
-                result = assemble_underwriting_output(
-                    model=pkl_model,
-                    category_mix="Balanced",
-                    vision_features=vision,
-                    geo_features=geo_data,
-                    trust_score=1.0,
-                    inventory_days=inventory_days,
-                    receivable_days=receivable_days,
-                    payable_days=payable_days,
-                )
-                est_revenue = int(result["estimated_revenue"])
-                net_income = float(result["net_income"])
-                final_loan = float(result["final_loan"])
-
-                # Clamp revenue to realistic range
-                est_revenue = max(5_000, min(est_revenue, 600_000))
-                net_cash_flow = int(net_income)
-
-                # Depletion penalty for empty shelves (overrides model intercept)
-                if vision.get("shelf_density_index", 0) < 0.15:
-                    penalty_factor = max(0.1, vision.get("shelf_density_index", 0) * 4)
-                    est_revenue = int(est_revenue * penalty_factor)
-                    net_cash_flow = int(net_cash_flow * penalty_factor)
-                    final_loan = final_loan * penalty_factor
-
-                loan_band = _loan_band_label(final_loan)
-
-                confidence = 0.75
-                if vision.get("images_analyzed", 0) >= 4: confidence += 0.06
-                if bank_parsed: confidence += 0.06
-                if bill_parsed: confidence += 0.05
-                if geo_multiplier != 1.0: confidence += 0.04
-                if vision.get("shelf_density_index", 0) < 0.15: confidence -= 0.25
-                confidence = round(min(confidence, 0.95), 3)
-
-                logger.info(f"Fusion engine: revenue=\u20b9{est_revenue:,} | loan={final_loan:,.0f} | ccc={result['ccc_tier']}")
-
-                return {
-                    "monthly_revenue": est_revenue,
-                    "net_cash_flow": net_cash_flow,
-                    "safe_loan_band": loan_band,
-                    "confidence_score": confidence,
-                    "model_used": "kirana_model.pkl",
-                    "ccc_tier": result.get("ccc_tier", ""),
-                }
-            except Exception as e:
-                logger.warning(f"Fusion engine prediction failed: {e} — falling back to heuristics")
-
-    # Heuristic fallback
-    density = vision.get("shelf_density_index", 0.2)
-    detections = vision.get("total_product_detections", 100)
-    density_lift = 1.0 + density * 2.0
-    base_revenue = int(detections * 1_200 * density_lift * geo_multiplier)
-    monthly_revenue = max(5_000, min(base_revenue, 600_000))
-    cf_rate = 0.10 + (density * 0.08)
-    net_cash_flow = int(monthly_revenue * cf_rate)
-    loan_proxy = net_cash_flow * 6
-
-    # Depletion penalty for empty shelves
-    if density < 0.15:
-        penalty_factor = max(0.1, density * 4)
-        monthly_revenue = int(monthly_revenue * penalty_factor)
-        net_cash_flow = int(net_cash_flow * penalty_factor)
-        loan_proxy = loan_proxy * penalty_factor
-
-    loan_band = _loan_band_label(loan_proxy)
-
-    confidence = 0.70
-    if vision.get("images_analyzed", 0) >= 4: confidence += 0.06
-    if bank_parsed: confidence += 0.06
-    if bill_parsed: confidence += 0.05
-    if geo_multiplier != 1.0: confidence += 0.04
-    if vision.get("shelf_density_index", 0) < 0.15: confidence -= 0.25
-    confidence = round(min(confidence, 0.95), 3)
-
-    return {
-        "monthly_revenue": monthly_revenue,
-        "net_cash_flow": net_cash_flow,
-        "safe_loan_band": loan_band,
-        "confidence_score": confidence,
-        "model_used": "heuristic",
-        "ccc_tier": "N/A",
-    }
 
 
 def _loan_band_label(amount: float) -> str:
@@ -473,35 +544,151 @@ def _loan_band_label(amount: float) -> str:
     return "\u20b98L – \u20b915L"
 
 
+def _derive_financials(
+    vision: Dict[str, Any],
+    geo_data: Dict[str, Any],
+    bank_parsed: bool,
+    bill_parsed: bool,
+    *,
+    trust_score: float = 1.0,
+    store_verified: bool = True,
+    fraud_veto: bool = False,
+    veto_reasons: Optional[List[str]] = None,
+    inventory_days: Optional[float] = None,
+    receivable_days: Optional[float] = None,
+    payable_days: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Derive revenue, cash flow, loan band, and confidence with hard veto gates."""
+    geo_multiplier = float(geo_data.get("location_multiplier", geo_data.get("geo_multiplier", 1.0)))
+
+    result: Optional[Dict[str, Any]] = None
+    model_used = "heuristic"
+
+    if FUSION_AVAILABLE and load_pkl_model is not None and assemble_underwriting_output is not None:
+        pkl_model = load_pkl_model()
+        if pkl_model is not None:
+            try:
+                result = assemble_underwriting_output(
+                    model=pkl_model,
+                    category_mix="Balanced",
+                    vision_features=vision,
+                    geo_features=geo_data,
+                    trust_score=trust_score,
+                    inventory_days=inventory_days,
+                    receivable_days=receivable_days,
+                    payable_days=payable_days,
+                    store_verified=store_verified,
+                    fraud_veto=fraud_veto,
+                    veto_reasons=veto_reasons,
+                )
+                model_used = "kirana_model.pkl"
+            except Exception as e:
+                logger.warning(f"Fusion engine prediction failed: {e} — falling back to heuristic assembler")
+
+    if result is None:
+        from logicengine import calculate_ccc
+        ccc_val = calculate_ccc(inventory_days, receivable_days, payable_days)
+        if FUSION_AVAILABLE and assemble_from_heuristics is not None:
+            result = assemble_from_heuristics(
+                vision,
+                geo_data,
+                category_mix="Balanced",
+                ccc_value=ccc_val,
+                trust_score=trust_score,
+                store_verified=store_verified,
+                fraud_veto=fraud_veto,
+                veto_reasons=veto_reasons,
+            )
+        else:
+            raise RuntimeError("Fusion engine unavailable")
+
+    decision_status = str(result.get("decision_status", "MANUAL_REVIEW"))
+    reason_codes = list(result.get("reason_codes") or [])
+
+    if decision_status in ("REJECTED_INVALID_EVIDENCE", "REJECTED_FRAUD"):
+        return {
+            "monthly_revenue": 0,
+            "net_cash_flow": 0,
+            "recommended_loan_amount": 0,
+            "safe_loan_band": "INELIGIBLE",
+            "confidence_score": 0.0 if decision_status == "REJECTED_INVALID_EVIDENCE" else round(min(trust_score, 0.20), 3),
+            "model_used": model_used,
+            "ccc_tier": "ineligible",
+            "decision_status": decision_status,
+            "reason_codes": reason_codes,
+            "shap_details": result.get("shap_details", {"attribution_mode": "none_rejected", "contributions": []}),
+        }
+
+    est_revenue = int(max(5_000, min(int(result["estimated_revenue"]), 600_000)))
+    net_cash_flow = int(result["net_income"])
+    final_loan = float(result["final_loan"])
+
+    if vision.get("shelf_density_index", 0) < 0.15:
+        penalty_factor = max(0.25, float(vision.get("shelf_density_index", 0)) * 4.0)
+        est_revenue = int(est_revenue * penalty_factor)
+        net_cash_flow = int(net_cash_flow * penalty_factor)
+        final_loan = final_loan * penalty_factor
+
+    loan_band = _loan_band_label(final_loan)
+
+    base_conf = 0.75 if model_used == "kirana_model.pkl" else 0.65
+    if vision.get("images_analyzed", 0) >= 4:
+        base_conf += 0.06
+    if bank_parsed:
+        base_conf += 0.06
+    if bill_parsed:
+        base_conf += 0.05
+    if geo_multiplier != 1.0:
+        base_conf += 0.04
+    if vision.get("shelf_density_index", 0) < 0.15:
+        base_conf -= 0.25
+    confidence = round(max(0.0, min(base_conf * trust_score, 0.95)), 3)
+
+    return {
+        "monthly_revenue": est_revenue,
+        "net_cash_flow": net_cash_flow,
+        "recommended_loan_amount": int(round(final_loan)),
+        "safe_loan_band": loan_band,
+        "confidence_score": confidence,
+        "model_used": model_used,
+        "ccc_tier": str(result.get("ccc_tier", "")),
+        "decision_status": decision_status,
+        "reason_codes": reason_codes,
+        "shap_details": result.get("shap_details", {"attribution_mode": "heuristic_proxy", "contributions": []}),
+    }
+
+
 def _build_risk_flags(
     fraud_flags: List[str],
-    geo_data: Dict,
-    vision: Dict,
+    geo_data: Dict[str, Any],
+    vision: Dict[str, Any],
     confidence: float,
+    duplicate_detected: bool,
+    exif_flags: List[str],
 ) -> List[Dict[str, Any]]:
     """Build structured risk flag objects for the frontend ValidationPanel."""
     flags = []
-    density = vision.get("shelf_density_index", 0)
-    geo_mult = geo_data.get("geo_multiplier", 1.0)
-    detections = vision.get("total_product_detections", 0)
+    density = float(vision.get("shelf_density_index", 0))
+    geo_mult = float(geo_data.get("geo_multiplier", 1.0))
+    detections = int(vision.get("total_product_detections", 0))
 
-    # Address / document
-    has_fraud_doc = any("address" in f.lower() for f in fraud_flags)
+    has_gps_spoof = any(
+        f in exif_flags
+        for f in ("location_spoofing_attempt", "LOCATION_MISMATCH_FRAUD")
+    ) or any("address" in f.lower() or "location" in f.lower() for f in fraud_flags)
     flags.append({
         "flag": "Address Mismatch",
-        "severity": "high" if has_fraud_doc else "cleared",
+        "severity": "high" if has_gps_spoof else ("medium" if "metadata_stripped_suspicious" in exif_flags else "cleared"),
         "source": "document",
     })
 
-    # Inventory staging
-    staging = density > 0.75 and geo_mult < 1.0
+    staging_hit = any("staging" in f.lower() for f in fraud_flags) or (density > 0.75 and geo_mult < 1.0)
     flags.append({
         "flag": "Inventory Staging Mismatch",
-        "severity": "medium" if staging else "cleared",
+        "severity": "high" if any("staging" in f.lower() for f in fraud_flags) else ("medium" if staging_hit else "cleared"),
         "source": "vision",
     })
 
-    # Vision vs geo alignment
     geo_vision_mismatch = detections > 200 and geo_mult < 1.0
     flags.append({
         "flag": "Vision vs Geo Mismatch",
@@ -509,18 +696,27 @@ def _build_risk_flags(
         "source": "vision",
     })
 
-    # Entity conflict
-    has_entity = any("duplicate" in f.lower() or "conflict" in f.lower() for f in fraud_flags)
+    has_entity = duplicate_detected or any(
+        any(tok in f.lower() for tok in (
+            "duplicate",
+            "conflict",
+            "internet_scraped",
+            "camera_fingerprint",
+            "video_context",
+            "payment_bill_date_mismatch",
+            "bank_vs_vision_revenue_divergence",
+        ))
+        for f in fraud_flags
+    )
     flags.append({
         "flag": "Entity Conflict",
         "severity": "high" if has_entity else "cleared",
         "source": "system",
     })
 
-    # Confidence penalty
     flags.append({
         "flag": "Confidence Penalty",
-        "severity": "medium" if confidence < 0.70 else ("low" if confidence < 0.80 else "cleared"),
+        "severity": "high" if confidence < 0.50 else ("medium" if confidence < 0.70 else ("low" if confidence < 0.80 else "cleared")),
         "source": "model",
     })
 
@@ -528,26 +724,28 @@ def _build_risk_flags(
 
 
 def _process_bank_statement(pdf_path: str) -> Dict[str, Any]:
-    """Parse bank statement PDF — returns parsed=True only with real data."""
-    try:
-        if not PDF_AVAILABLE or PyPDF2 is None:
-            raise ImportError("PyPDF2 unavailable")
-        with open(pdf_path, "rb") as f:
-            reader = PyPDF2.PdfReader(f)
-            text = "".join(p.extract_text() or "" for p in reader.pages)
-            return {
-                "pages": len(reader.pages),
-                "estimated_transactions": len(text.split("\n")) // 3,
-                "text_length": len(text),
-                "parsed": True,
-            }
-    except Exception as e:
-        logger.warning(f"Bank statement parse failed: {e}")
-        return {"pages": 1, "estimated_transactions": 50, "text_length": 0, "parsed": False}
+    """Parse bank statement PDF using real pdfplumber transaction extractor."""
+    if not BANK_PARSER_AVAILABLE or parse_bank_statement_pdf is None:
+        return {
+            "pages": 0,
+            "transaction_count": 0,
+            "estimated_transactions": 0,
+            "upi_transaction_count": 0,
+            "credit_count": 0,
+            "debit_count": 0,
+            "total_credits": 0.0,
+            "total_debits": 0.0,
+            "estimated_monthly_inflow": 0.0,
+            "date_span_days": 0,
+            "text_length": 0,
+            "parsed": False,
+            "status": "pdf_parser_unavailable",
+        }
+    return parse_bank_statement_pdf(pdf_path)
 
 
 def _process_supplier_bill(image_path: str) -> Dict[str, Any]:
-    """Basic supplier bill image check."""
+    """Basic supplier bill image verification."""
     try:
         with Image.open(image_path) as img:
             return {"width": img.width, "height": img.height, "format": img.format, "parsed": True}
@@ -558,65 +756,439 @@ def _process_supplier_bill(image_path: str) -> Dict[str, Any]:
 
 # ── API Endpoints ─────────────────────────────────────────────────────────────
 
-@app.get("/")
-async def root():
-    return {
-        "service": "KiranaFlow AI API",
-        "version": "2.0.0",
-        "status": "running",
-        "docs": "/docs",
-    }
-
-
-from fastapi.responses import StreamingResponse
-
 @app.post("/generate_report")
 async def generate_report(data: PredictionResponse):
-    """Generate a high-fidelity PDF report from the prediction response."""
+    """Generate a factual PDF report from the prediction response."""
     try:
         from pdf_generator import generate_sanction_report
         storefront_image_path = None
-        if data.session_id:
-            potential_image = TEMP_UPLOADS_DIR / data.session_id / "store_0.jpg"
-            if potential_image.exists():
-                storefront_image_path = str(potential_image)
-            else:
-                potential_image = TEMP_UPLOADS_DIR / data.session_id / "store_0.png"
-                if potential_image.exists():
-                    storefront_image_path = str(potential_image)
-        
-        pdf_buffer = generate_sanction_report(data.dict(), storefront_image_path=storefront_image_path)
+        if data.session_id and re.fullmatch(r"[a-f0-9]{32}", data.session_id):
+            thumb_path = REPORT_THUMBS_DIR / f"{data.session_id}.jpg"
+            if thumb_path.exists():
+                storefront_image_path = str(thumb_path)
+
+        pdf_buffer = generate_sanction_report(data.model_dump(), storefront_image_path=storefront_image_path)
         return StreamingResponse(
             pdf_buffer,
             media_type="application/pdf",
-            headers={"Content-Disposition": "attachment; filename=KiranaFlow_Report.pdf"}
+            headers={"Content-Disposition": "attachment; filename=KiranaFlow_Report.pdf"},
         )
     except Exception as e:
         logger.error(f"PDF generation failed: {e}")
         raise HTTPException(status_code=500, detail=f"Failed to generate PDF: {str(e)}")
 
 
-@app.get("/health")
-async def health():
-    """System health check — used by frontend 'API Connected' badge."""
-    from vision import _resolve_model_path, YOLO_AVAILABLE, _yolo_model
-    model_path = _resolve_model_path()
-    pkl_ready = False
-    if FUSION_AVAILABLE and load_pkl_model is not None:
-        pkl_ready = load_pkl_model() is not None
-    return {
-        "status": "healthy",
-        "yolo_available": YOLO_AVAILABLE,
-        "model_loaded": _yolo_model is not None,
-        "model_path": str(model_path) if model_path else None,
-        "pkl_model_loaded": pkl_ready,
-        "geo_available": GEO_AVAILABLE,
-        "fraud_available": FRAUD_AVAILABLE,
-        "ocr_available": OCR_AVAILABLE,
-        "auditor_available": AUDITOR_AVAILABLE,
-        "fusion_available": FUSION_AVAILABLE,
-        "pdf_available": PDF_AVAILABLE,
+def execute_underwriting_session(
+    *,
+    session_id: str,
+    session_dir: Path,
+    image_paths: List[str],
+    original_filenames: List[str],
+    bank_path: Optional[str] = None,
+    bill_path: Optional[str] = None,
+    receipt_path: Optional[str] = None,
+    video_path: Optional[str] = None,
+    lat: Optional[float] = None,
+    lon: Optional[float] = None,
+    inventory_days: Optional[float] = None,
+    receivable_days: Optional[float] = None,
+    payable_days: Optional[float] = None,
+    duplicate_auditor: Optional[Callable[[List[str]], Dict[str, Any]]] = None,
+    retain_thumbnail: bool = True,
+    calibration_db: Optional[Any] = None,
+    calibration_tenant_id: Optional[str] = None,
+) -> Tuple[PredictionResponse, Dict[str, Any]]:
+    """Shared fail-closed underwriting pipeline used by both /predict and /v1/assessments."""
+    # ── Step 1: Pixel & File Integrity Pre-Check ──────────────────────────
+    integrity_res = precheck_batch_integrity(image_paths)
+    if not integrity_res["passed"]:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error": "INVALID_STORE_EVIDENCE",
+                "reason_codes": integrity_res["reason_codes"],
+                "message": "Uploaded image(s) failed integrity validation (corrupt, blank, or low resolution).",
+                "per_image": integrity_res["per_image"],
+            },
+        )
+
+    # ── Step 2: YOLO Vision Extraction (store photos only, fail-closed) ───
+    try:
+        vision = extract_vision_features(image_paths)
+    except VisionUnavailableError as vue:
+        raise HTTPException(
+            status_code=503,
+            detail={"error": "VISION_ENGINE_UNAVAILABLE", "message": str(vue)},
+        )
+    except VisionInferenceError as vie:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error": "INVALID_STORE_EVIDENCE",
+                "reason_codes": ["CORRUPT_OR_UNREADABLE_IMAGE"],
+                "message": str(vie),
+            },
+        )
+
+    # ── Step 3: Stage-1 Store Domain Gatekeeper (HTTP 422) ────────────────
+    gatekeeper_res = validate_store_batch(image_paths, vision_features=vision)
+    if not gatekeeper_res["passed"]:
+        logger.warning(f"[{session_id}] Stage-1 Gatekeeper rejected upload: {gatekeeper_res['reason_codes']}")
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error": "INVALID_STORE_EVIDENCE",
+                "reason_codes": gatekeeper_res["reason_codes"],
+                "message": gatekeeper_res["message"],
+                "per_image": gatekeeper_res["per_image"],
+            },
+        )
+
+    # ── Step 4: Non-Inflating 3-Frame Video Audit ─────────────────────────
+    video_res: Dict[str, Any] = {
+        "status": "not_provided",
+        "frames_sampled": 0,
+        "staged_video_upload": False,
+        "context_mismatch": False,
+        "trust_cap": 1.0,
+        "flags": [],
     }
+    if video_path is not None:
+        video_res = verify_shop_video(
+            video_path=video_path,
+            store_image_paths=image_paths,
+            store_detections=int(vision.get("total_product_detections", 0)),
+            temp_dir=session_dir,
+            frame_gatekeeper_fn=lambda fp: evaluate_single_image(fp),
+        )
+
+    # ── Step 5: EXIF Metadata & Filename Provenance Audit ─────────────────
+    exif_audit: Dict[str, Any] = {
+        "results": [],
+        "overall_confidence": 1.0,
+        "flags": [],
+        "hard_fraud_veto": False,
+    }
+    if AUDITOR_AVAILABLE and audit_image_batch is not None:
+        exif_audit = audit_image_batch(
+            image_paths,
+            lat,
+            lon,
+            original_filenames=original_filenames,
+        )
+
+    # ── Step 6: Intra-Batch & Historical Duplicate Check ──────────────────
+    dup_audit: Dict[str, Any] = {
+        "duplicate_detected": False,
+        "flags": [],
+        "trust_score": 1.0,
+        "hashes": [],
+        "sha256s": [],
+    }
+    if duplicate_auditor is not None:
+        dup_audit = duplicate_auditor(image_paths)
+    elif FRAUD_AVAILABLE and audit_batch_duplicates is not None:
+        dup_audit = audit_batch_duplicates(image_paths, persist_new=True)
+
+    duplicate_detected = bool(dup_audit.get("duplicate_detected", False))
+
+    # ── Step 7: Document, OCR Truth Layer & Payment Reconciliation ──────────
+    bank_data = _process_bank_statement(bank_path) if bank_path else {
+        "parsed": False, "status": "not_provided",
+    }
+    bill_data = _process_supplier_bill(bill_path) if bill_path else {
+        "parsed": False,
+    }
+
+    ocr_bill_amount: Optional[float] = None
+    ocr_status = "not_provided"
+    bill_ocr_res: Optional[Dict[str, Any]] = None
+    truth_flags: List[str] = []
+    if bill_path is not None:
+        if OCR_AVAILABLE and _ocr_process_bill is not None:
+            try:
+                bill_ocr_res = _ocr_process_bill(bill_path)
+                raw_amt = bill_ocr_res.get("total_amount")
+                ocr_bill_amount = float(raw_amt) if raw_amt is not None else None
+                bill_ocr_status = str(bill_ocr_res.get("status", "unknown"))
+                if bill_ocr_status == "binary_missing":
+                    ocr_status = "binary_missing"
+                elif ocr_bill_amount is not None:
+                    ocr_status = "parsed"
+                    if FRAUD_AVAILABLE and run_truth_layer is not None:
+                        truth_res = run_truth_layer(
+                            float(vision.get("inventory_value_proxy", 0.0)),
+                            bill_path,
+                        )
+                        truth_flags = list(truth_res.get("truth_flags", []))
+                else:
+                    ocr_status = bill_ocr_status
+            except Exception as _oe:
+                logger.warning(f"[{session_id}] OCR failed: {_oe}")
+                ocr_status = "ocr_error"
+        else:
+            ocr_status = "ocr_unavailable"
+
+    receipt_ocr_res: Optional[Dict[str, Any]] = None
+    if receipt_path is not None:
+        if OCR_AVAILABLE and _ocr_process_receipt is not None:
+            try:
+                receipt_ocr_res = _ocr_process_receipt(receipt_path)
+            except Exception as _re:
+                logger.warning(f"[{session_id}] Payment receipt OCR failed: {_re}")
+                receipt_ocr_res = {"payment_date": None, "total_amount": None, "status": "ocr_error"}
+        else:
+            receipt_ocr_res = {"payment_date": None, "total_amount": None, "status": "ocr_unavailable"}
+
+    payment_recon: Dict[str, Any] = {
+        "status": "not_provided",
+        "bill_date": (bill_ocr_res or {}).get("document_date"),
+        "payment_date": None,
+    }
+    if (bill_ocr_res is not None or receipt_ocr_res is not None) and reconcile_bill_and_payment is not None:
+        payment_recon = reconcile_bill_and_payment(bill_ocr_res, receipt_ocr_res)
+
+    payment_trust = 1.0
+    extra_doc_flags: List[str] = list(truth_flags)
+    if payment_recon.get("status") == "mismatch":
+        extra_doc_flags.append("PAYMENT_BILL_DATE_MISMATCH")
+        payment_trust = 0.45
+
+    # ── Step 8: Geo Intelligence ──────────────────────────────────────────
+    geo_data = _get_geo_data(lat, lon)
+    geo_multiplier = float(geo_data.get("location_multiplier", geo_data.get("geo_multiplier", 1.0)))
+
+    # ── Step 9: Consolidated Fraud Flags & Trust Score ────────────────────
+    fraud_check = _get_fraud_flags(
+        vision,
+        geo_data,
+        bank_data["parsed"],
+        bill_data["parsed"],
+        ocr_bill_amount,
+        inventory_days=inventory_days,
+    )
+    fraud_flags: List[str] = list(fraud_check["flags"])
+    for extra in (
+        exif_audit.get("flags", [])
+        + dup_audit.get("flags", [])
+        + video_res.get("flags", [])
+        + extra_doc_flags
+    ):
+        if extra not in fraud_flags:
+            fraud_flags.append(extra)
+
+    if not fraud_flags:
+        fraud_flags = ["No fraud indicators detected"]
+
+    exif_trust = float(exif_audit.get("overall_confidence", 1.0))
+    dup_trust = float(dup_audit.get("trust_score", 1.0))
+    video_trust = float(video_res.get("trust_cap", 1.0))
+    stock_trust = float(fraud_check.get("stock_trust", 1.0))
+    if "potential_stock_staging" in truth_flags:
+        stock_trust = min(stock_trust, 0.55)
+
+    trust_score = round(
+        max(0.0, min(exif_trust, dup_trust, video_trust, stock_trust, payment_trust)),
+        3,
+    )
+    fraud_veto = bool(
+        duplicate_detected
+        or exif_audit.get("hard_fraud_veto")
+        or video_res.get("context_mismatch")
+        or trust_score <= 0.15
+    )
+
+    reason_codes = [
+        f
+        for f in (
+            exif_audit.get("flags", [])
+            + dup_audit.get("flags", [])
+            + video_res.get("flags", [])
+            + extra_doc_flags
+        )
+    ]
+    if any("staging" in f.lower() for f in fraud_flags):
+        reason_codes.append("STOCK_STAGING_MISMATCH")
+    reason_codes = list(dict.fromkeys(reason_codes))
+
+    # ── Step 10: CCC & Financial Underwriting ─────────────────────────────
+    from logicengine import calculate_ccc
+    ccc_value = calculate_ccc(inventory_days, receivable_days, payable_days)
+
+    financials = _derive_financials(
+        vision,
+        geo_data,
+        bank_data["parsed"],
+        bill_data["parsed"],
+        trust_score=trust_score,
+        store_verified=True,
+        fraud_veto=fraud_veto,
+        veto_reasons=reason_codes,
+        inventory_days=inventory_days,
+        receivable_days=receivable_days,
+        payable_days=payable_days,
+    )
+
+    bank_inflow = float(bank_data.get("estimated_monthly_inflow") or 0.0)
+    est_rev_val = float(financials.get("monthly_revenue") or 0.0)
+    if bank_data.get("parsed") and bank_inflow > 0.0 and est_rev_val > 0.0:
+        rev_ratio = max(est_rev_val / bank_inflow, bank_inflow / est_rev_val)
+        if rev_ratio > 3.0:
+            if "No fraud indicators detected" in fraud_flags:
+                fraud_flags = []
+            if "BANK_VS_VISION_REVENUE_DIVERGENCE" not in fraud_flags:
+                fraud_flags.append("BANK_VS_VISION_REVENUE_DIVERGENCE")
+            if "BANK_VS_VISION_REVENUE_DIVERGENCE" not in reason_codes:
+                reason_codes.append("BANK_VS_VISION_REVENUE_DIVERGENCE")
+            trust_score = round(min(trust_score, 0.55), 3)
+            financials["confidence_score"] = round(min(float(financials["confidence_score"]), 0.55), 3)
+
+    confidence = float(financials["confidence_score"])
+    decision_status = str(financials["decision_status"])
+    confidence, cal_meta = apply_dynamic_confidence_calibration(
+        confidence,
+        db=calibration_db,
+        tenant_id=calibration_tenant_id,
+        decision_status=decision_status,
+    )
+
+    shap_details = financials.get("shap_details") or {}
+    attribution_mode = str(shap_details.get("attribution_mode", "heuristic_proxy"))
+    if attribution_mode == "tree_shap" and shap_details.get("contributions"):
+        shap = [
+            {
+                "feature": item["feature"],
+                "value": float(item["value"]),
+                "raw_feature": item.get("raw_feature"),
+                "shap_inr": item.get("shap_inr"),
+            }
+            for item in shap_details["contributions"]
+        ]
+    elif decision_status.startswith("REJECTED_") or attribution_mode == "none_rejected":
+        shap = []
+        attribution_mode = "none_rejected"
+    else:
+        shap = _build_shap_contributions(vision, geo_multiplier, bill_data["parsed"], fraud_flags)
+        attribution_mode = "heuristic_proxy"
+
+    risk_flags = _build_risk_flags(
+        fraud_flags,
+        geo_data,
+        vision,
+        confidence,
+        duplicate_detected=duplicate_detected,
+        exif_flags=list(exif_audit.get("flags", [])),
+    )
+
+    high_risk_flags = [f for f in risk_flags if f["severity"] == "high"]
+    if decision_status in ("REJECTED_FRAUD", "REJECTED_INVALID_EVIDENCE"):
+        review_route = "Rejected"
+        fraud_status = "Rejected — Critical Fraud / Evidence Veto"
+    elif confidence >= 0.80 and trust_score >= 0.80 and not high_risk_flags:
+        review_route = "Auto Approved"
+        fraud_status = "No Flags Detected"
+        decision_status = "AUTO_APPROVE"
+    elif high_risk_flags or confidence < 0.55 or trust_score < 0.50:
+        review_route = "Flagged"
+        fraud_status = "Flags Detected — Investigation Required"
+        decision_status = "MANUAL_REVIEW"
+    else:
+        review_route = "Manual Review"
+        fraud_status = "No Critical Flags"
+        decision_status = "MANUAL_REVIEW"
+
+    if decision_status.startswith("REJECTED_"):
+        daily_sales_range = [0, 0]
+        monthly_revenue_range = [0, 0]
+        monthly_income_range = [0, 0]
+    else:
+        margin = 1.0 - confidence
+        rev = financials["monthly_revenue"]
+        rev_min = int(rev * (1 - margin) / 1000) * 1000
+        rev_max = int(rev * (1 + margin) / 1000) * 1000
+        inc = financials["net_cash_flow"]
+        inc_min = int(inc * (1 - margin) / 500) * 500
+        inc_max = int(inc * (1 + margin) / 500) * 500
+        daily_sales_range = [rev_min // 30, rev_max // 30]
+        monthly_revenue_range = [rev_min, rev_max]
+        monthly_income_range = [inc_min, inc_max]
+
+    if retain_thumbnail and image_paths:
+        _save_report_thumbnail(image_paths[0], session_id)
+
+    data_provenance = {
+        "geo_source": geo_data.get("geo_source", "fallback"),
+        "ocr_status": ocr_status,
+        "bank_parser_status": bank_data.get("status", "not_provided"),
+        "payment_reconciliation": payment_recon.get("status", "not_provided"),
+        "video_status": video_res.get("status", "not_provided"),
+        "vision_model": Path(str(vision.get("model_path") or "best.onnx")).name,
+        "vision_runtime": get_vision_runtime(),
+        "gatekeeper_backends": gatekeeper_res.get("gatekeeper_backends", {}),
+        "attribution_mode": attribution_mode,
+        "shap_base_value": shap_details.get("base_value"),
+        "calibration_status": cal_meta.get("calibration_status", "uncalibrated_proxy_v1"),
+        "calibration_multiplier": cal_meta.get("confidence_multiplier", 1.0),
+        "calibration_samples": cal_meta.get("sample_count", 0),
+        "vision_valuation_mode": vision.get("calibration_note", "uncalibrated_unit_proxy_120_inr"),
+    }
+
+    resp = PredictionResponse(
+        session_id=session_id,
+        inventory_days=inventory_days,
+        receivable_days=receivable_days,
+        payable_days=payable_days,
+        monthly_revenue=financials["monthly_revenue"],
+        net_cash_flow=financials["net_cash_flow"],
+        daily_sales_range=daily_sales_range,
+        monthly_revenue_range=monthly_revenue_range,
+        monthly_income_range=monthly_income_range,
+        safe_loan_band=financials["safe_loan_band"],
+        recommended_loan_amount=financials["recommended_loan_amount"],
+        confidence_score=confidence,
+        trust_score=trust_score,
+        ccc_tier=str(financials.get("ccc_tier", "N/A")),
+        ccc_value=float(ccc_value),
+        location_tier=str(geo_data.get("location_tier", "medium")),
+        geo_multiplier=geo_multiplier,
+        decision_status=decision_status,
+        reason_codes=list(dict.fromkeys(reason_codes + financials.get("reason_codes", []))),
+        fraud_status=fraud_status,
+        review_route=review_route,
+        fraud_flags=fraud_flags,
+        exif_flags=list(exif_audit.get("flags", [])),
+        duplicate_detected=duplicate_detected,
+        vision_features=VisionFeatures(**vision),
+        geo_features=GeoFeatures(
+            location_tier=str(geo_data.get("location_tier", "medium")),
+            geo_multiplier=geo_multiplier,
+            area_type=str(geo_data.get("area_type", "unknown")),
+            competition_density=float(geo_data.get("competition_density", 0.0)),
+            latitude=lat,
+            longitude=lon,
+            geo_source=str(geo_data.get("geo_source", "fallback")),
+            demand_score=float(geo_data.get("demand_score", 0.0)),
+            population_density=float(geo_data.get("population_density", 0.0)),
+            node_density=float(geo_data.get("node_density", 0.0)),
+            poi_count=float(geo_data.get("poi_count", 0.0)),
+            data_confidence=str(geo_data.get("data_confidence", "low")),
+            city_name=geo_data.get("city_name"),
+        ),
+        shap_contributions=[ShapContribution(**s) for s in shap],
+        risk_flags=[RiskFlag(**r) for r in risk_flags],
+        raw_metadata=RawMetadata(
+            mode="yolo",
+            processed_images=vision.get("images_analyzed", len(image_paths)),
+            yolo_model=vision.get("model_path", "best.pt"),
+            lat=lat,
+            lon=lon,
+        ),
+        video_analysis=video_res,
+        bank_analysis=bank_data if bank_path else None,
+        payment_reconciliation=payment_recon if (bill_path or receipt_path) else None,
+        data_provenance=data_provenance,
+    )
+    return resp, dup_audit
 
 
 @app.post("/predict", response_model=PredictionResponse)
@@ -624,6 +1196,7 @@ async def predict(
     store_photos: List[UploadFile] = File(..., description="3–5 store interior images (JPG/PNG)"),
     bank_statement: Optional[UploadFile] = File(None, description="Bank statement PDF (Optional)"),
     supplier_bill: Optional[UploadFile] = File(None, description="Supplier bill image (JPG/PNG) (Optional)"),
+    payment_receipt: Optional[UploadFile] = File(None, description="Optional payment receipt image (JPG/PNG)"),
     lat: Optional[float] = Form(None, description="Store latitude"),
     lon: Optional[float] = Form(None, description="Store longitude"),
     inventory_days: Optional[float] = Form(None, description="Working capital: inventory days"),
@@ -631,25 +1204,11 @@ async def predict(
     payable_days: Optional[float] = Form(None, description="Working capital: payable days"),
     shop_video: Optional[UploadFile] = File(None, description="Optional 1-minute shop video (MP4/MOV/AVI/MKV)"),
 ):
-    """
-    Main underwriting endpoint.
-
-    Accepts store photos, bank statement, and supplier bill.
-    Returns a full underwriting assessment with vision signals, geo intelligence,
-    fraud checks, and financial recommendations.
-    """
-
-    # ── Input validation ──────────────────────────────────────────────────────
+    """Main underwriting endpoint with Stage-1 gatekeeper and hard fraud vetos."""
     if len(store_photos) < 3:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Minimum 3 store photos required. Got {len(store_photos)}.",
-        )
+        raise HTTPException(status_code=400, detail=f"Minimum 3 store photos required. Got {len(store_photos)}.")
     if len(store_photos) > 5:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Maximum 5 store photos allowed. Got {len(store_photos)}.",
-        )
+        raise HTTPException(status_code=400, detail=f"Maximum 5 store photos allowed. Got {len(store_photos)}.")
 
     def _is_pdf(upload: UploadFile) -> bool:
         ct = (upload.content_type or "").lower()
@@ -661,209 +1220,104 @@ async def predict(
         fn = (upload.filename or "").lower()
         return any(x in ct for x in ["jpeg", "jpg", "png"]) or fn.endswith((".jpg", ".jpeg", ".png"))
 
+    def _is_video(upload: UploadFile) -> bool:
+        ct = (upload.content_type or "").lower()
+        fn = (upload.filename or "").lower()
+        return ct.startswith("video/") or fn.endswith((".mp4", ".mov", ".avi", ".mkv"))
+
     if bank_statement is not None and not _is_pdf(bank_statement):
         raise HTTPException(400, "bank_statement must be a PDF file.")
     if supplier_bill is not None and not _is_image(supplier_bill):
         raise HTTPException(400, "supplier_bill must be a JPG or PNG image.")
+    if payment_receipt is not None and not _is_image(payment_receipt):
+        raise HTTPException(400, "payment_receipt must be a JPG or PNG image.")
+    if shop_video is not None and not _is_video(shop_video):
+        raise HTTPException(400, "shop_video must be MP4, MOV, AVI, or MKV.")
     for i, photo in enumerate(store_photos):
         if not _is_image(photo):
             raise HTTPException(400, f"store_photos[{i}] must be JPG or PNG.")
 
-    # ── Save uploads to temp directory ───────────────────────────────────────
     session_id = uuid.uuid4().hex
     session_dir = TEMP_UPLOADS_DIR / session_id
     session_dir.mkdir(parents=True, exist_ok=True)
 
     image_paths: List[str] = []
+    original_filenames: List[str] = []
     bank_path: Optional[str] = None
     bill_path: Optional[str] = None
+    receipt_path: Optional[str] = None
+    video_path: Optional[str] = None
 
     try:
-        # Store photos
         for i, photo in enumerate(store_photos):
-            ext = Path(photo.filename or f"photo_{i}.jpg").suffix or ".jpg"
+            orig = photo.filename or f"store_{i}.jpg"
+            ext = Path(orig).suffix or ".jpg"
             dest = session_dir / f"store_{i}{ext}"
             _save_upload(photo, dest)
             image_paths.append(str(dest))
+            original_filenames.append(orig)
 
-        # Bank statement
         if bank_statement is not None:
             bank_dest = session_dir / "bank_statement.pdf"
             _save_upload(bank_statement, bank_dest)
             bank_path = str(bank_dest)
 
-        # Supplier bill
         if supplier_bill is not None:
             ext = Path(supplier_bill.filename or "bill.jpg").suffix or ".jpg"
             bill_dest = session_dir / f"supplier_bill{ext}"
             _save_upload(supplier_bill, bill_dest)
             bill_path = str(bill_dest)
 
-        # Video frames
+        if payment_receipt is not None:
+            rec_ext = Path(payment_receipt.filename or "receipt.jpg").suffix or ".jpg"
+            rec_dest = session_dir / f"payment_receipt{rec_ext}"
+            _save_upload(payment_receipt, rec_dest)
+            receipt_path = str(rec_dest)
+
         if shop_video is not None:
-            try:
-                vid_ext = Path(shop_video.filename or "video.mp4").suffix or ".mp4"
-                vid_dest = session_dir / f"shop_video{vid_ext}"
-                _save_upload(shop_video, vid_dest)
-                from vision import process_video_frames
-                vid_frames = process_video_frames(str(vid_dest), session_dir)
-                if vid_frames:
-                    image_paths.extend(vid_frames)
-                    logger.info(f"[{session_id}] Extracted {len(vid_frames)} frames from video")
-            except Exception as ve:
-                logger.warning(f"[{session_id}] Video upload handling failed: {ve}")
+            vid_ext = Path(shop_video.filename or "video.mp4").suffix or ".mp4"
+            vid_dest = session_dir / f"shop_video{vid_ext}"
+            _save_upload(shop_video, vid_dest)
+            video_path = str(vid_dest)
 
-        logger.info(f"[{session_id}] Files saved — {len(image_paths)} photos (including video frames)")
+        cal_db = None
+        try:
+            from sqlalchemy import inspect as sa_inspect
+            sess = get_session_factory()()
+            if sa_inspect(sess.get_bind()).has_table("loan_outcomes"):
+                cal_db = sess
+            else:
+                sess.close()
+        except Exception:
+            cal_db = None
 
-        # ── EXIF metadata audit (GPS spoofing check) ──────────────────────────
-        exif_audit: Dict[str, Any] = {"results": [], "overall_confidence": 1.0, "flags": []}
-        if AUDITOR_AVAILABLE and audit_image_batch is not None:
-            try:
-                exif_audit = audit_image_batch(image_paths, lat, lon)
-                logger.info(f"[{session_id}] EXIF audit flags: {exif_audit['flags']}")
-            except Exception as _ae:
-                logger.warning(f"[{session_id}] EXIF audit failed: {_ae}")
-
-        # ── YOLO vision pipeline ──────────────────────────────────────────────
-        logger.info(f"[{session_id}] Running YOLO vision pipeline...")
-        vision = extract_vision_features(image_paths)
-
-        # ── Document processing ───────────────────────────────────────────────
-        logger.info(f"[{session_id}] Processing documents...")
-        bank_data = _process_bank_statement(bank_path) if bank_path else {"parsed": False, "income_proxy": None}
-        bill_data = _process_supplier_bill(bill_path) if bill_path else {"parsed": False, "inventory_proxy": None}
-
-        # OCR bill amount for fraud cross-check
-        ocr_bill_amount: Optional[float] = None
-        if OCR_AVAILABLE and _ocr_process_bill is not None and bill_path is not None:
-            try:
-                ocr_result = _ocr_process_bill(bill_path)
-                raw_amt = ocr_result.get("total_amount")
-                ocr_bill_amount = float(raw_amt) if raw_amt is not None else None
-                logger.info(f"[{session_id}] OCR bill amount: {ocr_bill_amount}")
-            except Exception as _oe:
-                logger.warning(f"[{session_id}] OCR failed: {_oe}")
-
-        # ── Geo intelligence ──────────────────────────────────────────────────
-        logger.info(f"[{session_id}] Computing geo intelligence...")
-        geo_data = _get_geo_data(lat, lon)
-        geo_multiplier = float(geo_data.get("location_multiplier", geo_data.get("geo_multiplier", 1.0)))
-
-        # ── Fraud checks ──────────────────────────────────────────────────────
-        logger.info(f"[{session_id}] Running fraud checks...")
-        fraud_flags = _get_fraud_flags(vision, bank_data["parsed"], bill_data["parsed"], inventory_days)
-
-        # Merge EXIF fraud flags
-        for _ef in exif_audit.get("flags", []):
-            if _ef not in fraud_flags:
-                fraud_flags.append(_ef)
-
-        exif_trust = float(exif_audit.get("overall_confidence", 1.0))
-
-        # ── CCC computation ───────────────────────────────────────────────────
-        from logicengine import calculate_ccc
-        ccc_value = calculate_ccc(inventory_days, receivable_days, payable_days)
-        logger.info(f"[{session_id}] CCC={ccc_value:.1f} days (inv={inventory_days}, rec={receivable_days}, pay={payable_days})")
-
-        # ── Duplicate image detection ─────────────────────────────────────────
-        duplicate_detected = False
-        if FRAUD_AVAILABLE and generate_image_fingerprint is not None and check_for_duplicates is not None:
-            try:
-                for ipath in image_paths:
-                    fp = generate_image_fingerprint(ipath)
-                    if fp:
-                        dup_result = check_for_duplicates(fp)
-                        if dup_result.get("is_duplicate"):
-                            duplicate_detected = True
-                            fraud_flags_pre = ["Duplicate evidence detected — possible re-submission"]
-                            break
-            except Exception as _de:
-                logger.warning(f"[{session_id}] Duplicate check failed: {_de}")
-
-        # ── Financial derivations (real ML model or heuristics) ───────────────
-        financials = _derive_financials(
-            vision, geo_data, bank_data["parsed"], bill_data["parsed"], ocr_bill_amount,
-            inventory_days=inventory_days, receivable_days=receivable_days, payable_days=payable_days,
-        )
-        confidence = round(min(financials["confidence_score"] * exif_trust, 0.95), 3)
-
-        # ── Interpretability ──────────────────────────────────────────────────
-        shap = _build_shap_contributions(
-            vision, geo_multiplier, bank_data["parsed"], bill_data["parsed"], fraud_flags
-        )
-        risk_flags = _build_risk_flags(fraud_flags, geo_data, vision, confidence)
-
-        # ── Review routing ────────────────────────────────────────────────────
-        high_risk_flags = [f for f in risk_flags if f["severity"] == "high"]
-        if confidence >= 0.82 and not high_risk_flags:
-            review_route = "Auto Approved"
-            fraud_status = "No Flags Detected"
-        elif high_risk_flags or confidence < 0.55:
-            review_route = "Flagged"
-            fraud_status = "Flags Detected — Investigation Required"
-        else:
-            review_route = "Manual Review"
-            fraud_status = "No Critical Flags" if not high_risk_flags else "Review Recommended"
-
-        # ── Build Ranges ──────────────────────────────────────────────────────
-        margin = 1.0 - confidence
-        rev = financials["monthly_revenue"]
-        rev_min = int(rev * (1 - margin) / 1000) * 1000
-        rev_max = int(rev * (1 + margin) / 1000) * 1000
-
-        inc = financials["net_cash_flow"]
-        inc_min = int(inc * (1 - margin) / 500) * 500
-        inc_max = int(inc * (1 + margin) / 500) * 500
-
-        # ── Build response ────────────────────────────────────────────────────
-        response = PredictionResponse(
-            session_id=session_id,
-            inventory_days=inventory_days,
-            receivable_days=receivable_days,
-            payable_days=payable_days,
-            monthly_revenue=financials["monthly_revenue"],
-            net_cash_flow=financials["net_cash_flow"],
-            daily_sales_range=[rev_min // 30, rev_max // 30],
-            monthly_revenue_range=[rev_min, rev_max],
-            monthly_income_range=[inc_min, inc_max],
-            safe_loan_band=financials["safe_loan_band"],
-            confidence_score=confidence,
-            ccc_tier=str(financials.get("ccc_tier", "N/A")),
-            ccc_value=float(ccc_value),
-            location_tier=str(geo_data.get("location_tier", "medium")),
-            geo_multiplier=geo_multiplier,
-            fraud_status=fraud_status,
-            review_route=review_route,
-            fraud_flags=fraud_flags,
-            exif_flags=list(exif_audit.get("flags", [])),
-            duplicate_detected=duplicate_detected,
-            vision_features=VisionFeatures(**vision),
-            geo_features=GeoFeatures(
-                location_tier=str(geo_data.get("location_tier", "medium")),
-                geo_multiplier=geo_multiplier,
-                area_type=str(geo_data.get("area_type", "unknown")),
-                competition_density=float(geo_data.get("competition_density", 0.0)),
-                latitude=lat,
-                longitude=lon,
-            ),
-            shap_contributions=[ShapContribution(**s) for s in shap],
-            risk_flags=[RiskFlag(**r) for r in risk_flags],
-            raw_metadata=RawMetadata(
-                mode="yolo" if not vision.get("demo_mode") else "demo",
-                processed_images=vision.get("images_analyzed", len(image_paths)),
-                yolo_model=vision.get("model_path", "unknown"),
+        try:
+            resp, _ = execute_underwriting_session(
+                session_id=session_id,
+                session_dir=session_dir,
+                image_paths=image_paths,
+                original_filenames=original_filenames,
+                bank_path=bank_path,
+                bill_path=bill_path,
+                receipt_path=receipt_path,
+                video_path=video_path,
                 lat=lat,
                 lon=lon,
-            ),
-        )
-
-        logger.info(
-            f"[{session_id}] ✅ Assessment complete | "
-            f"revenue=₹{financials['monthly_revenue']:,} | "
-            f"confidence={confidence:.0%} | "
-            f"route={review_route}"
-        )
-        return response
+                inventory_days=inventory_days,
+                receivable_days=receivable_days,
+                payable_days=payable_days,
+                duplicate_auditor=None,
+                retain_thumbnail=True,
+                calibration_db=cal_db,
+                calibration_tenant_id=None,
+            )
+            return resp
+        finally:
+            if cal_db is not None:
+                try:
+                    cal_db.close()
+                except Exception:
+                    pass
 
     except HTTPException:
         raise
@@ -871,7 +1325,6 @@ async def predict(
         logger.exception(f"[{session_id}] Unhandled error in /predict: {e}")
         raise HTTPException(status_code=500, detail=f"Underwriting pipeline error: {str(e)}")
     finally:
-        # Clean up temp files to avoid disk accumulation
         try:
             shutil.rmtree(session_dir, ignore_errors=True)
         except Exception:
@@ -882,10 +1335,7 @@ async def predict(
 
 @app.post("/vision/analyze")
 async def analyze_single_image(file: UploadFile = File(...)):
-    """
-    Standalone YOLO inference endpoint for a single image.
-    Useful for testing the vision pipeline independently.
-    """
+    """Standalone YOLO + Stage-1 gatekeeper endpoint for a single image."""
     if not file.content_type or not file.content_type.startswith("image/"):
         raise HTTPException(400, "File must be an image (JPG/PNG).")
 
@@ -896,8 +1346,25 @@ async def analyze_single_image(file: UploadFile = File(...)):
         ext = Path(file.filename or "img.jpg").suffix or ".jpg"
         img_path = session_dir / f"image{ext}"
         _save_upload(file, img_path)
+
+        integrity = precheck_batch_integrity([str(img_path)])
+        if not integrity["passed"]:
+            raise HTTPException(
+                status_code=422,
+                detail={"error": "INVALID_IMAGE", "reason_codes": integrity["reason_codes"]},
+            )
         features = extract_vision_features([str(img_path)])
-        return {"status": "success", "features": features}
+        per_img = features["per_image"][0] if features.get("per_image") else {}
+        gk = evaluate_single_image(
+            str(img_path),
+            retail_detections=per_img.get("detections"),
+            retail_shelf_density=per_img.get("shelf_density"),
+        )
+        return {"status": "success", "gatekeeper": gk, "features": features}
+    except VisionUnavailableError as vue:
+        raise HTTPException(status_code=503, detail=str(vue))
+    except VisionInferenceError as vie:
+        raise HTTPException(status_code=422, detail=str(vie))
     finally:
         shutil.rmtree(session_dir, ignore_errors=True)
 
@@ -919,8 +1386,6 @@ async def parse_bank_statement(file: UploadFile = File(...)):
     finally:
         shutil.rmtree(session_dir, ignore_errors=True)
 
-
-# ── Dev server entrypoint ─────────────────────────────────────────────────────
 
 if __name__ == "__main__":
     uvicorn.run(
