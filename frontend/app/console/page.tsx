@@ -4,18 +4,21 @@ import { useEffect, useState } from 'react'
 import {
   API_BASE_URL,
   createApiKey,
+  createOperatorUser,
   createTenant,
   deleteWebhook,
   downloadUsageCsv,
   getV1Usage,
   listApiKeys,
+  listOperatorUsers,
   listTenants,
   listWebhooks,
+  loginOperator,
   registerWebhook,
   revokeApiKey,
 } from '@/lib/api'
 import { loadB2BCredentials, saveB2BCredentials } from '@/lib/store'
-import { ApiKeyInfo, TenantInfo, UsageMetricsResponse, WebhookInfo } from '@/types'
+import { ApiKeyInfo, OperatorUserInfo, TenantInfo, UsageMetricsResponse, WebhookInfo } from '@/types'
 
 const ALL_SCOPES = [
   'assessments:write',
@@ -93,6 +96,15 @@ export default function ConsolePage() {
   const [whUrl, setWhUrl] = useState('')
   const [mintedWhSecret, setMintedWhSecret] = useState<string | null>(null)
   const [docTab, setDocTab] = useState<'curl' | 'python' | 'node'>('curl')
+  const [operators, setOperators] = useState<OperatorUserInfo[]>([])
+  const [opEmail, setOpEmail] = useState('')
+  const [opName, setOpName] = useState('')
+  const [opPassword, setOpPassword] = useState('')
+  const [opRole, setOpRole] = useState('credit_analyst')
+  const [loginEmail, setLoginEmail] = useState('')
+  const [loginPassword, setLoginPassword] = useState('')
+  const [activeOperatorEmail, setActiveOperatorEmail] = useState('')
+  const [activeOperatorRole, setActiveOperatorRole] = useState('')
   const [statusMsg, setStatusMsg] = useState<string | null>(null)
   const [errMsg, setErrMsg] = useState<string | null>(null)
   const [mounted, setMounted] = useState(false)
@@ -107,6 +119,8 @@ export default function ConsolePage() {
         if (targetTid) setSelectedTenantId(targetTid)
         const ks = await listApiKeys(tok, targetTid || undefined, k || undefined)
         setKeys(ks)
+        const usrs = await listOperatorUsers(tok, targetTid || undefined, k || undefined).catch(() => [])
+        setOperators(usrs)
       } catch {
         // Admin/key list may fail if credentials empty/invalid
       }
@@ -133,6 +147,8 @@ export default function ConsolePage() {
     setAdminToken(creds.adminToken)
     setApiKey(creds.apiKey)
     setSelectedTenantId(creds.tenantId)
+    setActiveOperatorEmail(creds.operatorEmail || '')
+    setActiveOperatorRole(creds.operatorRole || '')
     refreshPortalData(creds.adminToken, creds.apiKey, creds.tenantId).finally(() => setMounted(true))
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
@@ -227,6 +243,60 @@ export default function ConsolePage() {
     } catch (err: any) {
       setErrMsg(err.message || 'Webhook registration failed')
     }
+  }
+
+  const handleCreateOperator = async (e: React.FormEvent) => {
+    e.preventDefault()
+    setErrMsg(null)
+    setStatusMsg(null)
+    try {
+      const created = await createOperatorUser(
+        adminToken,
+        {
+          email: opEmail.trim(),
+          full_name: opName.trim(),
+          password: opPassword,
+          role: opRole,
+          tenant_id: selectedTenantId || undefined,
+        },
+        apiKey || undefined
+      )
+      setOpEmail('')
+      setOpName('')
+      setOpPassword('')
+      setStatusMsg(`Provisioned ${created.role} account for ${created.email}`)
+      await refreshPortalData(adminToken, apiKey, selectedTenantId)
+    } catch (err: any) {
+      setErrMsg(err.message || 'Failed creating operator user')
+    }
+  }
+
+  const handleOperatorLogin = async (e: React.FormEvent) => {
+    e.preventDefault()
+    setErrMsg(null)
+    setStatusMsg(null)
+    try {
+      const res = await loginOperator(loginEmail.trim(), loginPassword)
+      saveB2BCredentials({
+        operatorToken: res.access_token,
+        operatorEmail: res.user.email,
+        operatorRole: res.user.role,
+        tenantId: res.user.tenant_id || selectedTenantId,
+      })
+      setActiveOperatorEmail(res.user.email)
+      setActiveOperatorRole(res.user.role)
+      setLoginPassword('')
+      setStatusMsg(`Signed in as ${res.user.email} (${res.user.role})`)
+    } catch (err: any) {
+      setErrMsg(err.message || 'Operator login failed')
+    }
+  }
+
+  const handleOperatorLogout = () => {
+    saveB2BCredentials({ operatorToken: '', operatorEmail: '', operatorRole: '' })
+    setActiveOperatorEmail('')
+    setActiveOperatorRole('')
+    setStatusMsg('Signed out operator JWT session.')
   }
 
   const quotaPct = usage ? Math.min(100, Math.round((usage.used_this_month / Math.max(usage.monthly_quota, 1)) * 100)) : 0
@@ -582,6 +652,95 @@ export default function ConsolePage() {
         <pre className="text-xs mono text-slate-300 bg-black/30 rounded-xl p-4 border border-white/[0.06] overflow-x-auto leading-relaxed">
           {SNIPPETS[docTab]}
         </pre>
+      </div>
+
+      {/* ── Enterprise RBAC Operator Accounts & JWT Login ── */}
+      <div className="grid grid-cols-1 xl:grid-cols-2 gap-5">
+        <form onSubmit={handleOperatorLogin} className="card p-5 space-y-3">
+          <div className="flex items-center justify-between">
+            <p className="title">Operator JWT Sign-In (RBAC Session)</p>
+            {activeOperatorEmail && (
+              <button type="button" onClick={handleOperatorLogout} className="text-xs text-red-400 font-bold">
+                Sign Out
+              </button>
+            )}
+          </div>
+          {activeOperatorEmail ? (
+            <div className="p-3 rounded-xl border border-teal-500/30 bg-teal-500/[0.07] text-xs space-y-1">
+              <p className="text-teal-300 font-bold">Active Session: {activeOperatorEmail}</p>
+              <p className="text-slate-400 mono">Role: {activeOperatorRole}</p>
+            </div>
+          ) : (
+            <p className="text-xs text-slate-500">Authenticate underwriters/analysts via signed JWT instead of sharing static API keys.</p>
+          )}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <input
+              type="email"
+              required
+              placeholder="analyst@lender.in"
+              value={loginEmail}
+              onChange={e => setLoginEmail(e.target.value)}
+              className="input text-xs py-2"
+            />
+            <input
+              type="password"
+              required
+              placeholder="Password"
+              value={loginPassword}
+              onChange={e => setLoginPassword(e.target.value)}
+              className="input text-xs py-2"
+            />
+          </div>
+          <button type="submit" className="btn-primary text-xs px-4 py-2">Sign In Operator</button>
+        </form>
+
+        <form onSubmit={handleCreateOperator} className="card p-5 space-y-3">
+          <p className="title">Provision Team RBAC User</p>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <input
+              type="text"
+              required
+              placeholder="Full Name"
+              value={opName}
+              onChange={e => setOpName(e.target.value)}
+              className="input text-xs py-2"
+            />
+            <input
+              type="email"
+              required
+              placeholder="Email address"
+              value={opEmail}
+              onChange={e => setOpEmail(e.target.value)}
+              className="input text-xs py-2"
+            />
+            <input
+              type="password"
+              required
+              minLength={8}
+              placeholder="Password (min 8 chars)"
+              value={opPassword}
+              onChange={e => setOpPassword(e.target.value)}
+              className="input text-xs py-2"
+            />
+            <select value={opRole} onChange={e => setOpRole(e.target.value)} className="input text-xs py-2">
+              <option value="viewer">viewer</option>
+              <option value="credit_analyst">credit_analyst (Maker)</option>
+              <option value="senior_underwriter">senior_underwriter (Checker)</option>
+              <option value="tenant_admin">tenant_admin</option>
+            </select>
+          </div>
+          <button type="submit" className="btn-secondary text-xs px-4 py-2">Create Operator User</button>
+          {operators.length > 0 && (
+            <div className="space-y-1 pt-2 border-t border-white/[0.06] max-h-36 overflow-y-auto">
+              {operators.map(u => (
+                <div key={u.user_id} className="flex items-center justify-between text-xs py-1 px-2 rounded bg-white/[0.02]">
+                  <span className="text-slate-300 truncate">{u.full_name} ({u.email})</span>
+                  <span className="mono text-[10px] text-teal-400">{u.role}</span>
+                </div>
+              ))}
+            </div>
+          )}
+        </form>
       </div>
     </div>
   )

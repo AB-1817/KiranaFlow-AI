@@ -24,6 +24,9 @@ export interface B2BCredentials {
   apiKey: string
   adminToken: string
   tenantId: string
+  operatorToken?: string
+  operatorEmail?: string
+  operatorRole?: string
 }
 
 const ASSESSMENTS_KEY = 'kf_assessments'
@@ -31,16 +34,19 @@ const AUDIT_KEY = 'kf_audit'
 const B2B_CREDS_KEY = 'kf_b2b_creds'
 
 export function loadB2BCredentials(): B2BCredentials {
-  if (typeof window === 'undefined') return { apiKey: '', adminToken: '', tenantId: '' }
+  if (typeof window === 'undefined') return { apiKey: '', adminToken: '', tenantId: '', operatorToken: '', operatorEmail: '', operatorRole: '' }
   try {
     const parsed = JSON.parse(localStorage.getItem(B2B_CREDS_KEY) || '{}')
     return {
       apiKey: typeof parsed.apiKey === 'string' ? parsed.apiKey : '',
       adminToken: typeof parsed.adminToken === 'string' ? parsed.adminToken : '',
       tenantId: typeof parsed.tenantId === 'string' ? parsed.tenantId : '',
+      operatorToken: typeof parsed.operatorToken === 'string' ? parsed.operatorToken : '',
+      operatorEmail: typeof parsed.operatorEmail === 'string' ? parsed.operatorEmail : '',
+      operatorRole: typeof parsed.operatorRole === 'string' ? parsed.operatorRole : '',
     }
   } catch {
-    return { apiKey: '', adminToken: '', tenantId: '' }
+    return { apiKey: '', adminToken: '', tenantId: '', operatorToken: '', operatorEmail: '', operatorRole: '' }
   }
 }
 

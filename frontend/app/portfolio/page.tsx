@@ -29,10 +29,11 @@ export default function PortfolioPage() {
     let active = true
     const init = async () => {
       const creds = loadB2BCredentials()
-      if (active) setApiKey(creds.apiKey)
-      if (creds.apiKey) {
+      const token = creds.apiKey || creds.operatorToken || ''
+      if (active) setApiKey(token)
+      if (token) {
         try {
-          const rows = await listV1Assessments(creds.apiKey, 100)
+          const rows = await listV1Assessments(token, 100)
           if (active) {
             setAssessments(rows.map(normalizeV1AssessmentToStored))
             setDataSource('database')

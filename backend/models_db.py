@@ -87,6 +87,9 @@ class Assessment(Base):
     payload_json: Mapped[Dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
     error_detail: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     model_version: Mapped[str] = mapped_column(String(64), nullable=False, default="kirana_model_v2.1")
+    consent_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    consent_granted: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    media_erased_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
@@ -175,3 +178,75 @@ class LoanOutcome(Base):
     notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     is_sandbox: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     reported_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class OperatorUser(Base):
+    __tablename__ = "operator_users"
+    __table_args__ = (
+        Index("ix_operator_tenant_role", "tenant_id", "role"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    tenant_id: Mapped[Optional[str]] = mapped_column(
+        ForeignKey("tenants.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    email: Mapped[str] = mapped_column(String(160), nullable=False, unique=True, index=True)
+    full_name: Mapped[str] = mapped_column(String(120), nullable=False)
+    role: Mapped[str] = mapped_column(String(32), nullable=False, default="credit_analyst")
+    password_hash: Mapped[str] = mapped_column(String(256), nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    last_login_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class DecisionApprovalRequest(Base):
+    __tablename__ = "decision_approval_requests"
+    __table_args__ = (
+        Index("ix_override_req_tenant_status", "tenant_id", "status"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False, index=True)
+    assessment_id: Mapped[str] = mapped_column(ForeignKey("assessments.id", ondelete="CASCADE"), nullable=False, index=True)
+    requested_by_actor_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    requested_by_role: Mapped[str] = mapped_column(String(32), nullable=False)
+    proposed_status: Mapped[str] = mapped_column(String(40), nullable=False)
+    notes: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="pending", index=True)
+    reviewed_by_actor_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    review_notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    reviewed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class RateLimitEvent(Base):
+    __tablename__ = "rate_limit_events"
+    __table_args__ = (
+        Index("ix_ratelimit_key_epoch", "key_id", "created_epoch"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    key_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    created_epoch: Mapped[float] = mapped_column(Float, nullable=False)
+
+
+class AsyncJob(Base):
+    __tablename__ = "async_jobs"
+    __table_args__ = (
+        Index("ix_async_jobs_status_run_after", "status", "run_after"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    job_type: Mapped[str] = mapped_column(String(48), nullable=False, index=True)
+    tenant_id: Mapped[Optional[str]] = mapped_column(
+        ForeignKey("tenants.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    resource_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    payload_json: Mapped[Dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="queued", index=True)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    max_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=3)
+    last_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    run_after: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)

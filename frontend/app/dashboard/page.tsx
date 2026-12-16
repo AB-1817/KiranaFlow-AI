@@ -49,11 +49,12 @@ export default function DashboardPage() {
     let active = true
     const init = async () => {
       const creds = loadB2BCredentials()
-      if (creds.apiKey) {
+      const token = creds.apiKey || creds.operatorToken || ''
+      if (token) {
         try {
           const [rows, u] = await Promise.all([
-            listV1Assessments(creds.apiKey, 50),
-            getV1Usage(creds.apiKey).catch(() => null),
+            listV1Assessments(token, 50),
+            getV1Usage(token).catch(() => null),
           ])
           if (active) {
             setAssessments(rows.map(normalizeV1AssessmentToStored))

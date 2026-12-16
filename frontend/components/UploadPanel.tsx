@@ -1,6 +1,6 @@
 'use client'
 
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import dynamic from 'next/dynamic'
 import { UploadedFile } from '@/types'
 
@@ -24,6 +24,8 @@ interface Props {
   showFraudSummary?: boolean
   duplicateDetected?: boolean
   hasMetadataWarning?: boolean
+  consentGranted: boolean
+  setConsentGranted: (b: boolean) => void
   lat: string; setLat: (v: string) => void
   lon: string; setLon: (v: string) => void
 }
@@ -42,16 +44,81 @@ export default function UploadPanel({
   showFraudSummary = false,
   duplicateDetected = false,
   hasMetadataWarning = false,
+  consentGranted,
+  setConsentGranted,
   lat, setLat, lon, setLon,
 }: Props) {
-  const photosRef  = useRef<HTMLInputElement>(null)
-  const bankRef    = useRef<HTMLInputElement>(null)
-  const billRef    = useRef<HTMLInputElement>(null)
-  const receiptRef = useRef<HTMLInputElement>(null)
-  const videoRef   = useRef<HTMLInputElement>(null)
+  const photosRef    = useRef<HTMLInputElement>(null)
+  const mobileCamRef = useRef<HTMLInputElement>(null)
+  const camVideoRef  = useRef<HTMLVideoElement>(null)
+  const camCanvasRef = useRef<HTMLCanvasElement>(null)
+  const camStreamRef = useRef<MediaStream | null>(null)
+  const bankRef      = useRef<HTMLInputElement>(null)
+  const billRef      = useRef<HTMLInputElement>(null)
+  const receiptRef   = useRef<HTMLInputElement>(null)
+  const videoRef     = useRef<HTMLInputElement>(null)
   const [dragPhoto, setDragPhoto] = useState(false)
+  const [cameraOpen, setCameraOpen] = useState(false)
+  const [cameraErr, setCameraErr] = useState<string | null>(null)
   const [address, setAddress] = useState('')
   const [isSearching, setIsSearching] = useState(false)
+
+  const stopCamera = () => {
+    if (camStreamRef.current) {
+      camStreamRef.current.getTracks().forEach(t => t.stop())
+      camStreamRef.current = null
+    }
+    setCameraOpen(false)
+  }
+
+  useEffect(() => {
+    return () => {
+      if (camStreamRef.current) {
+        camStreamRef.current.getTracks().forEach(t => t.stop())
+        camStreamRef.current = null
+      }
+    }
+  }, [])
+
+  const openLiveCamera = async () => {
+    setCameraErr(null)
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+      mobileCamRef.current?.click()
+      return
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 960 } },
+        audio: false,
+      })
+      camStreamRef.current = stream
+      setCameraOpen(true)
+      setTimeout(() => {
+        if (camVideoRef.current) {
+          camVideoRef.current.srcObject = stream
+        }
+      }, 50)
+    } catch (err: any) {
+      setCameraErr(err?.message || 'Camera access blocked — using mobile capture picker.')
+      mobileCamRef.current?.click()
+    }
+  }
+
+  const captureFromCamera = () => {
+    const vid = camVideoRef.current
+    const cvs = camCanvasRef.current
+    if (!vid || !cvs || vid.videoWidth === 0) return
+    cvs.width = vid.videoWidth
+    cvs.height = vid.videoHeight
+    const ctx = cvs.getContext('2d')
+    if (!ctx) return
+    ctx.drawImage(vid, 0, 0, cvs.width, cvs.height)
+    cvs.toBlob(blob => {
+      if (!blob) return
+      const f = new File([blob], `live_capture_${Date.now()}.jpg`, { type: 'image/jpeg' })
+      setStorePhotos([...storePhotos, { file: f, preview: URL.createObjectURL(f) }].slice(0, 5))
+    }, 'image/jpeg', 0.92)
+  }
 
   const hasSelectedCoords = Boolean(lat.trim() && lon.trim())
   const latNum = hasSelectedCoords ? Number.parseFloat(lat) : 18.5204
@@ -123,6 +190,49 @@ export default function UploadPanel({
           <p className="text-[10px] text-slate-600 mt-0.5">JPG, PNG · 3–5 required</p>
         </div>
         <input ref={photosRef} type="file" accept="image/jpeg,image/jpg,image/png" multiple onChange={e => addPhotos(e.target.files)} className="hidden" />
+        <input ref={mobileCamRef} type="file" accept="image/*" capture="environment" onChange={e => addPhotos(e.target.files)} className="hidden" />
+
+        <div className="mt-2 flex gap-2">
+          <button
+            type="button"
+            onClick={cameraOpen ? stopCamera : openLiveCamera}
+            disabled={storePhotos.length >= 5}
+            className="btn-secondary flex-1 justify-center text-[11px] py-1.5 disabled:opacity-40"
+          >
+            {cameraOpen ? 'Close Live Camera' : 'Live Camera Capture'}
+          </button>
+          <button
+            type="button"
+            onClick={() => mobileCamRef.current?.click()}
+            disabled={storePhotos.length >= 5}
+            className="btn-ghost text-[11px] px-2.5 border border-white/10 disabled:opacity-40"
+            title="Native Mobile Camera"
+          >
+            Device Cam
+          </button>
+        </div>
+
+        {cameraErr && <p className="mt-1.5 text-[10px] text-amber-400">{cameraErr}</p>}
+
+        {cameraOpen && (
+          <div className="mt-2.5 p-2 rounded-xl bg-black/50 border border-teal-500/30 space-y-2">
+            <video ref={camVideoRef} autoPlay playsInline muted className="w-full rounded-lg bg-black max-h-44 object-cover" />
+            <canvas ref={camCanvasRef} className="hidden" />
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={captureFromCamera}
+                disabled={storePhotos.length >= 5}
+                className="btn-primary flex-1 justify-center text-xs py-1.5"
+              >
+                Capture Photo ({storePhotos.length}/5)
+              </button>
+              <button type="button" onClick={stopCamera} className="btn-secondary text-xs px-3 py-1.5">
+                Done
+              </button>
+            </div>
+          </div>
+        )}
 
         {storePhotos.length > 0 && (
           <div className="mt-3 grid grid-cols-3 gap-1.5">
@@ -381,6 +491,19 @@ export default function UploadPanel({
           </div>
         ))}
       </div>
+
+      {/* DPDP Merchant Consent */}
+      <label className="flex items-start gap-2.5 p-3 rounded-xl bg-white/[0.02] border border-white/[0.08] cursor-pointer">
+        <input
+          type="checkbox"
+          checked={consentGranted}
+          onChange={e => setConsentGranted(e.target.checked)}
+          className="mt-0.5 rounded border-slate-600 text-teal-500 focus:ring-teal-500"
+        />
+        <span className="text-[11px] text-slate-400 leading-snug">
+          <strong className="text-slate-200">DPDP Consent:</strong> Merchant explicitly authorizes storefront photo &amp; financial document verification.
+        </span>
+      </label>
 
       {/* Fraud summary badges */}
       {showFraudSummary && (

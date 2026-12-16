@@ -12,8 +12,9 @@ import threading
 import time
 from collections import defaultdict, deque
 from dataclasses import dataclass
-from datetime import datetime, timezone
-from typing import Callable, Deque, Dict, Iterable, List, Optional, Tuple
+from datetime import datetime, timedelta, timezone
+from typing import Callable, Deque, Dict, FrozenSet, Iterable, List, Optional, Tuple
+import json
 
 from cryptography.fernet import Fernet
 from fastapi import Depends, Header, HTTPException, Request
@@ -21,7 +22,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from db import get_db
-from models_db import ApiKey, AuditLog, Tenant, UsageEvent
+from models_db import ApiKey, AuditLog, OperatorUser, RateLimitEvent, Tenant, UsageEvent
 
 VALID_SCOPES = frozenset({
     "assessments:write",
@@ -29,6 +30,8 @@ VALID_SCOPES = frozenset({
     "reports:read",
     "webhooks:write",
     "usage:read",
+    "overrides:propose",
+    "overrides:approve",
     "admin",
 })
 
@@ -39,6 +42,35 @@ DEFAULT_BROKER_SCOPES = [
     "webhooks:write",
     "usage:read",
 ]
+
+VALID_OPERATOR_ROLES = frozenset({
+    "viewer",
+    "credit_analyst",
+    "senior_underwriter",
+    "tenant_admin",
+    "platform_admin",
+})
+
+ROLE_SCOPES: Dict[str, FrozenSet[str]] = {
+    "viewer": frozenset({"assessments:read", "reports:read", "usage:read"}),
+    "credit_analyst": frozenset({
+        "assessments:read",
+        "assessments:write",
+        "reports:read",
+        "usage:read",
+        "overrides:propose",
+    }),
+    "senior_underwriter": frozenset({
+        "assessments:read",
+        "assessments:write",
+        "reports:read",
+        "usage:read",
+        "overrides:propose",
+        "overrides:approve",
+    }),
+    "tenant_admin": VALID_SCOPES,
+    "platform_admin": VALID_SCOPES,
+}
 
 
 def utcnow() -> datetime:
@@ -64,6 +96,88 @@ def _get_fernet() -> Fernet:
         master = "kiranaflow-local-dev-master-key-do-not-use-in-prod"
     digest = hashlib.sha256(master.encode("utf-8")).digest()
     return Fernet(base64.urlsafe_b64encode(digest))
+
+
+def _get_jwt_secret() -> bytes:
+    secret = os.getenv("KIRANAFLOW_JWT_SECRET", "").strip() or os.getenv("KIRANAFLOW_MASTER_KEY", "").strip()
+    if not secret:
+        if os.getenv("ENVIRONMENT", "").lower() == "production":
+            raise RuntimeError("KIRANAFLOW_JWT_SECRET or KIRANAFLOW_MASTER_KEY must be set in production")
+        secret = "kiranaflow-local-dev-jwt-secret-do-not-use-in-prod"
+    return secret.encode("utf-8")
+
+
+def hash_password(password: str) -> str:
+    """Hash operator password with random salt using stdlib hashlib.scrypt."""
+    salt = secrets.token_bytes(16)
+    derived = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=16384, r=8, p=1, dklen=32)
+    return f"scrypt${base64.b64encode(salt).decode('ascii')}${base64.b64encode(derived).decode('ascii')}"
+
+
+def verify_password(password: str, encoded_hash: str) -> bool:
+    """Constant-time verification of a scrypt password hash."""
+    try:
+        scheme, salt_b64, dk_b64 = encoded_hash.split("$", 2)
+        if scheme != "scrypt":
+            return False
+        salt = base64.b64decode(salt_b64.encode("ascii"))
+        expected = base64.b64decode(dk_b64.encode("ascii"))
+        derived = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=16384, r=8, p=1, dklen=len(expected))
+        return hmac.compare_digest(derived, expected)
+    except Exception:
+        return False
+
+
+def _b64url_encode(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _b64url_decode(val: str) -> bytes:
+    pad = "=" * (-len(val) % 4)
+    return base64.urlsafe_b64decode((val + pad).encode("ascii"))
+
+
+def create_operator_jwt(user: OperatorUser, ttl_seconds: int = 8 * 3600) -> str:
+    """Issue signed HS256 JWT for authenticated enterprise dashboard operators."""
+    now = int(time.time())
+    header = {"alg": "HS256", "typ": "JWT"}
+    payload = {
+        "sub": user.id,
+        "email": user.email,
+        "role": user.role,
+        "tenant_id": user.tenant_id,
+        "iat": now,
+        "exp": now + max(60, int(ttl_seconds)),
+    }
+    signing_input = (
+        f"{_b64url_encode(json.dumps(header, separators=(',', ':')).encode('utf-8'))}."
+        f"{_b64url_encode(json.dumps(payload, separators=(',', ':')).encode('utf-8'))}"
+    )
+    sig = hmac.new(_get_jwt_secret(), signing_input.encode("ascii"), hashlib.sha256).digest()
+    return f"{signing_input}.{_b64url_encode(sig)}"
+
+
+def decode_operator_jwt(token: str) -> Dict[str, object]:
+    """Verify HS256 JWT signature and expiration; raise HTTP 401 on tampering/expiry."""
+    parts = token.strip().split(".")
+    if len(parts) != 3:
+        raise HTTPException(401, {"error": "INVALID_TOKEN", "message": "Malformed bearer token."})
+    signing_input = f"{parts[0]}.{parts[1]}".encode("ascii")
+    expected_sig = hmac.new(_get_jwt_secret(), signing_input, hashlib.sha256).digest()
+    try:
+        provided_sig = _b64url_decode(parts[2])
+    except Exception:
+        raise HTTPException(401, {"error": "INVALID_TOKEN", "message": "Malformed token signature."})
+    if not hmac.compare_digest(expected_sig, provided_sig):
+        raise HTTPException(401, {"error": "INVALID_TOKEN", "message": "Invalid token signature."})
+    try:
+        claims = json.loads(_b64url_decode(parts[1]).decode("utf-8"))
+    except Exception:
+        raise HTTPException(401, {"error": "INVALID_TOKEN", "message": "Corrupt token claims."})
+    exp = int(claims.get("exp") or 0)
+    if exp <= int(time.time()):
+        raise HTTPException(401, {"error": "TOKEN_EXPIRED", "message": "Session token has expired."})
+    return claims
 
 
 def encrypt_webhook_secret(secret: str) -> str:
@@ -126,18 +240,44 @@ def verify_webhook_signature(
 
 
 class SlidingWindowRateLimiter:
-    """Thread-safe in-memory 60-second sliding-window rate limiter per API key."""
+    """Thread-safe 60-second sliding-window rate limiter (DB-backed for multi-worker scale, memory fallback)."""
 
-    def __init__(self, clock: Callable[[], float] = time.monotonic):
+    def __init__(self, clock: Callable[[], float] = time.time):
         self._lock = threading.Lock()
         self._buckets: Dict[str, Deque[float]] = defaultdict(deque)
         self._clock = clock
 
-    def check_and_record(self, key_id: str, limit_rpm: int) -> Tuple[bool, int, int]:
+    def check_and_record(
+        self, key_id: str, limit_rpm: int, db: Optional[Session] = None
+    ) -> Tuple[bool, int, int]:
         """Return (allowed, remaining, retry_after_seconds)."""
         limit = max(int(limit_rpm), 1)
-        now = self._clock()
+        now = float(self._clock())
         cutoff = now - 60.0
+
+        if db is not None and os.getenv("RATE_LIMIT_BACKEND", "db").lower() != "memory":
+            try:
+                db.query(RateLimitEvent).filter(RateLimitEvent.created_epoch <= cutoff).delete(
+                    synchronize_session=False
+                )
+                recent_rows = (
+                    db.query(RateLimitEvent.created_epoch)
+                    .filter(RateLimitEvent.key_id == key_id, RateLimitEvent.created_epoch > cutoff)
+                    .order_by(RateLimitEvent.created_epoch.asc())
+                    .all()
+                )
+                if len(recent_rows) >= limit:
+                    oldest = float(recent_rows[0][0])
+                    retry_after = max(1, int(math.ceil(60.0 - (now - oldest))))
+                    db.commit()
+                    return False, 0, retry_after
+
+                db.add(RateLimitEvent(key_id=key_id, created_epoch=now))
+                db.commit()
+                remaining = max(0, limit - (len(recent_rows) + 1))
+                return True, remaining, 0
+            except Exception:
+                db.rollback()
 
         with self._lock:
             q = self._buckets[key_id]
@@ -152,9 +292,27 @@ class SlidingWindowRateLimiter:
             remaining = max(0, limit - len(q))
             return True, remaining, 0
 
-    def reset(self) -> None:
+    def reset(self, db: Optional[Session] = None) -> None:
         with self._lock:
             self._buckets.clear()
+        own_sess = None
+        target_db = db
+        if target_db is None and os.getenv("RATE_LIMIT_BACKEND", "db").lower() != "memory":
+            try:
+                from db import get_session_factory
+                own_sess = get_session_factory()()
+                target_db = own_sess
+            except Exception:
+                target_db = None
+        if target_db is not None:
+            try:
+                target_db.query(RateLimitEvent).delete(synchronize_session=False)
+                target_db.commit()
+            except Exception:
+                target_db.rollback()
+            finally:
+                if own_sess is not None:
+                    own_sess.close()
 
 
 rate_limiter = SlidingWindowRateLimiter()
@@ -168,6 +326,24 @@ class AuthContext:
     is_admin_token: bool = False
     rate_limit_remaining: Optional[int] = None
     rate_limit_rpm: Optional[int] = None
+    operator_user: Optional[OperatorUser] = None
+    role: Optional[str] = None
+
+    @property
+    def actor_type(self) -> str:
+        if self.operator_user is not None:
+            return "operator_user"
+        if self.is_admin_token:
+            return "admin"
+        return "api_key"
+
+    @property
+    def actor_id(self) -> str:
+        if self.operator_user is not None:
+            return self.operator_user.id
+        if self.api_key is not None:
+            return self.api_key.id
+        return "platform_admin"
 
 
 def extract_api_key_token(
@@ -267,6 +443,7 @@ def authenticate_api_key(
     db: Session,
     *,
     required_scopes: Iterable[str] = (),
+    allowed_roles: Optional[Iterable[str]] = None,
     enforce_rate_limit: bool = True,
     enforce_quota: bool = False,
 ) -> AuthContext:
@@ -274,9 +451,84 @@ def authenticate_api_key(
     if not token:
         raise HTTPException(
             status_code=401,
-            detail={"error": "MISSING_API_KEY", "message": "Provide X-API-Key or Authorization: Bearer <key>."},
+            detail={
+                "error": "MISSING_API_KEY",
+                "message": "Provide X-API-Key or Authorization: Bearer <key|jwt>.",
+            },
         )
+
+    # Support authenticated enterprise Operator JWT tokens (Authorization: Bearer <jwt>)
     if not (token.startswith("kf_live_") or token.startswith("kf_test_")):
+        if token.count(".") == 2:
+            claims = decode_operator_jwt(token)
+            user_id = str(claims.get("sub") or "")
+            user = db.query(OperatorUser).filter(OperatorUser.id == user_id).first()
+            if user is None or not user.is_active:
+                raise HTTPException(401, {"error": "OPERATOR_INACTIVE", "message": "User account disabled or missing."})
+
+            tenant_id_hdr = request.headers.get("X-Tenant-Id")
+            if user.role == "platform_admin":
+                target_tid = (tenant_id_hdr or user.tenant_id or "").strip()
+                tenant = (
+                    db.query(Tenant).filter(Tenant.id == target_tid).first()
+                    if target_tid
+                    else None
+                )
+                if tenant is None:
+                    tenant = Tenant(
+                        id="platform_admin",
+                        name="Platform Admin",
+                        business_type="internal",
+                        plan_tier="enterprise",
+                        monthly_quota=1_000_000,
+                        status="active",
+                    )
+            else:
+                if not user.tenant_id:
+                    raise HTTPException(403, {"error": "TENANT_UNBOUND", "message": "Operator is not assigned to a tenant."})
+                tenant = db.query(Tenant).filter(Tenant.id == user.tenant_id).first()
+                if tenant is None or tenant.status != "active":
+                    raise HTTPException(403, {"error": "TENANT_SUSPENDED", "message": "Tenant account inactive."})
+
+            if allowed_roles is not None and user.role not in set(allowed_roles):
+                raise HTTPException(
+                    status_code=403,
+                    detail={
+                        "error": "INSUFFICIENT_ROLE",
+                        "required_roles": sorted(allowed_roles),
+                        "current_role": user.role,
+                    },
+                )
+
+            granted = ROLE_SCOPES.get(user.role, frozenset())
+            needed = set(required_scopes)
+            if needed and "admin" not in granted and not needed.issubset(granted):
+                raise HTTPException(
+                    status_code=403,
+                    detail={"error": "INSUFFICIENT_SCOPE", "required": sorted(needed), "granted": sorted(granted)},
+                )
+
+            if enforce_quota:
+                used = get_monthly_billable_usage(db, tenant.id)
+                if used >= int(tenant.monthly_quota):
+                    raise HTTPException(
+                        status_code=402,
+                        detail={
+                            "error": "MONTHLY_QUOTA_EXCEEDED",
+                            "monthly_quota": int(tenant.monthly_quota),
+                            "used_this_month": used,
+                        },
+                    )
+
+            return AuthContext(
+                tenant=tenant,
+                api_key=None,
+                is_sandbox=False,
+                is_admin_token=(user.role == "platform_admin"),
+                operator_user=user,
+                role=user.role,
+            )
+
         raise HTTPException(
             status_code=401,
             detail={"error": "INVALID_API_KEY_FORMAT", "message": "API key must start with kf_live_ or kf_test_."},
@@ -326,7 +578,7 @@ def authenticate_api_key(
     remaining = None
     if enforce_rate_limit:
         allowed, remaining, retry_after = rate_limiter.check_and_record(
-            api_key.id, api_key.rate_limit_rpm
+            api_key.id, api_key.rate_limit_rpm, db=db
         )
         if not allowed:
             raise HTTPException(
@@ -380,13 +632,15 @@ def extract_api_key_header_from_request(request: Request) -> Optional[str]:
 def require_scopes(
     *scopes: str,
     enforce_quota: bool = False,
+    allowed_roles: Optional[Iterable[str]] = None,
 ) -> Callable[..., AuthContext]:
-    """Dependency factory enforcing X-API-Key auth, scopes, rate limits, and optional monthly quota."""
+    """Dependency factory enforcing X-API-Key or Operator JWT auth, roles/scopes, RPM, and quota."""
     def _dep(request: Request, db: Session = Depends(get_db)) -> AuthContext:
         return authenticate_api_key(
             request,
             db,
             required_scopes=scopes,
+            allowed_roles=allowed_roles,
             enforce_rate_limit=True,
             enforce_quota=enforce_quota,
         )
@@ -399,7 +653,7 @@ def require_admin_access(
     x_admin_token: Optional[str] = Header(default=None),
     db: Session = Depends(get_db),
 ) -> AuthContext:
-    """Allow either platform X-Admin-Token OR a tenant API key possessing the 'admin' scope."""
+    """Allow platform X-Admin-Token, platform_admin/tenant_admin Operator JWT, or 'admin' scope API key."""
     if verify_admin_token(x_admin_token):
         dummy_tenant = Tenant(
             id="platform_admin",
@@ -409,5 +663,11 @@ def require_admin_access(
             monthly_quota=1_000_000,
             status="active",
         )
-        return AuthContext(tenant=dummy_tenant, api_key=None, is_sandbox=False, is_admin_token=True)
+        return AuthContext(
+            tenant=dummy_tenant,
+            api_key=None,
+            is_sandbox=False,
+            is_admin_token=True,
+            role="platform_admin",
+        )
     return authenticate_api_key(request, db, required_scopes=("admin",), enforce_rate_limit=True)

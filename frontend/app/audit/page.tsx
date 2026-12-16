@@ -8,7 +8,14 @@ import {
   loadAuditEvents,
   loadB2BCredentials,
 } from '@/lib/store'
-import { getV1AuditLogs, overrideV1Assessment } from '@/lib/api'
+import {
+  getV1AuditLogs,
+  listV1OverrideRequests,
+  overrideV1Assessment,
+  proposeV1Override,
+  reviewV1OverrideRequest,
+} from '@/lib/api'
+import { OverrideRequestInfo } from '@/types'
 
 const eventStyle = (event: string, status: string) => {
   if (status === 'flagged')                              return { icon: '⚠', color: 'text-red-400',     bg: 'bg-red-500/10 border-red-500/25' }
@@ -32,12 +39,17 @@ export default function AuditPage() {
   const [overrideStatus, setOverrideStatus] = useState<'AUTO_APPROVE' | 'MANUAL_REVIEW' | 'REJECTED_FRAUD'>('MANUAL_REVIEW')
   const [overrideNotes, setOverrideNotes] = useState('')
   const [overrideMsg, setOverrideMsg] = useState<string | null>(null)
+  const [pendingOverrides, setPendingOverrides] = useState<OverrideRequestInfo[]>([])
   const [mounted, setMounted] = useState(false)
 
   const refreshLogs = async (key: string) => {
     if (key) {
       try {
-        const dbLogs = await getV1AuditLogs(key, 150)
+        const [dbLogs, reqs] = await Promise.all([
+          getV1AuditLogs(key, 150),
+          listV1OverrideRequests(key, 'pending').catch(() => []),
+        ])
+        setPendingOverrides(reqs)
         setEvents(
           dbLogs.map(log => {
             const rejected =
@@ -59,14 +71,16 @@ export default function AuditPage() {
         // Fallback smoothly to local events
       }
     }
+    setPendingOverrides([])
     setEvents(loadAuditEvents())
     setDataSource('session')
   }
 
   useEffect(() => {
     const creds = loadB2BCredentials()
-    setApiKey(creds.apiKey)
-    refreshLogs(creds.apiKey).finally(() => setMounted(true))
+    const token = creds.operatorToken || creds.apiKey
+    setApiKey(token)
+    refreshLogs(token).finally(() => setMounted(true))
   }, [])
 
   const handleOverride = async (e: React.FormEvent) => {
@@ -80,6 +94,31 @@ export default function AuditPage() {
       await refreshLogs(apiKey)
     } catch (err: any) {
       setOverrideMsg(`Override failed: ${err.message}`)
+    }
+  }
+
+  const handleProposeMaker = async () => {
+    setOverrideMsg(null)
+    if (!apiKey || !overrideId.trim() || overrideNotes.trim().length < 3) return
+    try {
+      const created = await proposeV1Override(apiKey, overrideId.trim(), overrideStatus, overrideNotes.trim())
+      setOverrideMsg(`Proposed Maker override ${created.request_id} (pending Checker review)`)
+      setOverrideNotes('')
+      await refreshLogs(apiKey)
+    } catch (err: any) {
+      setOverrideMsg(`Maker proposal failed: ${err.message}`)
+    }
+  }
+
+  const handleCheckerAction = async (requestId: string, action: 'approve' | 'reject') => {
+    setOverrideMsg(null)
+    if (!apiKey) return
+    try {
+      await reviewV1OverrideRequest(apiKey, requestId, action, `${action} via audit console`)
+      setOverrideMsg(`Checker ${action}d override request ${requestId}`)
+      await refreshLogs(apiKey)
+    } catch (err: any) {
+      setOverrideMsg(`Checker review blocked: ${err.message}`)
     }
   }
 
@@ -134,36 +173,74 @@ export default function AuditPage() {
             </div>
 
             {dataSource === 'database' && (
-              <form onSubmit={handleOverride} className="card p-4 space-y-2.5">
-                <p className="label">Manual Underwriter Override</p>
-                <input
-                  type="text"
-                  placeholder="kf_asm_..."
-                  value={overrideId}
-                  onChange={e => setOverrideId(e.target.value)}
-                  className="input text-xs py-2 mono"
-                />
-                <select
-                  value={overrideStatus}
-                  onChange={e => setOverrideStatus(e.target.value as any)}
-                  className="input text-xs py-2"
-                >
-                  <option value="AUTO_APPROVE">AUTO_APPROVE</option>
-                  <option value="MANUAL_REVIEW">MANUAL_REVIEW</option>
-                  <option value="REJECTED_FRAUD">REJECTED_FRAUD</option>
-                </select>
-                <input
-                  type="text"
-                  placeholder="Reason / branch visit note"
-                  value={overrideNotes}
-                  onChange={e => setOverrideNotes(e.target.value)}
-                  className="input text-xs py-2"
-                />
-                <button type="submit" className="btn-primary w-full justify-center text-xs py-2">
-                  Apply Override (Requires Admin Scope)
-                </button>
-                {overrideMsg && <p className="text-[11px] text-teal-400 mono">{overrideMsg}</p>}
-              </form>
+              <>
+                <form onSubmit={handleOverride} className="card p-4 space-y-2.5">
+                  <p className="label">Underwriter Override / Maker Proposal</p>
+                  <input
+                    type="text"
+                    placeholder="kf_asm_..."
+                    value={overrideId}
+                    onChange={e => setOverrideId(e.target.value)}
+                    className="input text-xs py-2 mono"
+                  />
+                  <select
+                    value={overrideStatus}
+                    onChange={e => setOverrideStatus(e.target.value as any)}
+                    className="input text-xs py-2"
+                  >
+                    <option value="AUTO_APPROVE">AUTO_APPROVE</option>
+                    <option value="MANUAL_REVIEW">MANUAL_REVIEW</option>
+                    <option value="REJECTED_FRAUD">REJECTED_FRAUD</option>
+                  </select>
+                  <input
+                    type="text"
+                    placeholder="Reason / branch visit note"
+                    value={overrideNotes}
+                    onChange={e => setOverrideNotes(e.target.value)}
+                    className="input text-xs py-2"
+                  />
+                  <button type="button" onClick={handleProposeMaker} className="btn-secondary w-full justify-center text-xs py-2">
+                    Propose Maker Override (Dual Approval)
+                  </button>
+                  <button type="submit" className="btn-primary w-full justify-center text-xs py-2">
+                    Direct Admin Override
+                  </button>
+                  {overrideMsg && <p className="text-[11px] text-teal-400 mono">{overrideMsg}</p>}
+                </form>
+
+                {pendingOverrides.length > 0 && (
+                  <div className="card p-4 space-y-2.5">
+                    <p className="label">Pending Checker Approvals ({pendingOverrides.length})</p>
+                    <div className="space-y-2 max-h-64 overflow-y-auto">
+                      {pendingOverrides.map(req => (
+                        <div key={req.request_id} className="p-2.5 rounded-lg bg-white/[0.03] border border-white/[0.08] space-y-1.5 text-xs">
+                          <div className="flex items-center justify-between">
+                            <span className="mono text-teal-400 font-bold">{req.assessment_id}</span>
+                            <span className="text-[10px] font-bold text-amber-300">{req.proposed_status}</span>
+                          </div>
+                          <p className="text-[11px] text-slate-400">{req.notes}</p>
+                          <div className="flex gap-1.5 pt-1">
+                            <button
+                              type="button"
+                              onClick={() => handleCheckerAction(req.request_id, 'approve')}
+                              className="flex-1 py-1 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 font-bold text-[11px]"
+                            >
+                              Approve
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleCheckerAction(req.request_id, 'reject')}
+                              className="flex-1 py-1 rounded bg-red-500/20 text-red-300 border border-red-500/30 font-bold text-[11px]"
+                            >
+                              Reject
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </>
             )}
 
             <div className="card p-4">

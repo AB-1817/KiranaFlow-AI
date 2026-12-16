@@ -126,6 +126,7 @@ export default function Home() {
   const [payableDays, setPayableDays] = useState(10)
   const [lat, setLat] = useState('')
   const [lon, setLon] = useState('')
+  const [consentGranted, setConsentGranted] = useState(true)
   const [activeApiKey, setActiveApiKey] = useState('')
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -139,18 +140,23 @@ export default function Home() {
     setActiveApiKey(loadB2BCredentials().apiKey)
   }, [])
 
-  const canSubmit = storePhotos.length >= 3
+  const canSubmit = storePhotos.length >= 3 && consentGranted
 
   const handleSubmit = async () => {
     setError(null)
     setErrorStatus(null)
     setErrorDetail(null)
+    if (!consentGranted) {
+      setError('Merchant DPDP consent checkbox must be checked before underwriting.')
+      return
+    }
     const validation = validateFiles(storePhotos.map(p => p.file), bankStatement, supplierBill?.file || null)
     if (!validation.valid) { setError(validation.error || 'Validation failed'); return }
     setLoading(true)
     try {
       const creds = loadB2BCredentials()
-      setActiveApiKey(creds.apiKey)
+      const authToken = creds.apiKey || creds.operatorToken || ''
+      setActiveApiKey(authToken)
       const res = await submitPrediction(
         storePhotos.map(p => p.file),
         bankStatement,
@@ -163,7 +169,9 @@ export default function Home() {
         payableDays,
         {
           paymentReceipt: paymentReceipt?.file || null,
-          apiKey: creds.apiKey || null,
+          apiKey: authToken || null,
+          consentGranted,
+          consentId: `dpdp_web_${Date.now()}`,
         }
       )
       saveAssessment(res)
@@ -213,6 +221,8 @@ export default function Home() {
             showFraudSummary={!!result}
             duplicateDetected={Boolean(result?.duplicate_detected || result?.fraud_flags?.some(flag => flag.toLowerCase().includes('duplicate')))}
             hasMetadataWarning={result?.fraud_flags?.some(flag => flag.toLowerCase().includes('metadata_stripped_suspicious')) ?? false}
+            consentGranted={consentGranted}
+            setConsentGranted={setConsentGranted}
             lat={lat} setLat={setLat} lon={lon} setLon={setLon}
           />
         </div>

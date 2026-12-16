@@ -2,19 +2,23 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import os
 import shutil
+import socket
 import time
 import uuid
+from datetime import timedelta
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
+from urllib.parse import urlparse
 
 from sqlalchemy.orm import Session
 
 import fraudengine
-from models_db import Assessment, AuditLog, ImageFingerprint, Webhook
+from models_db import Assessment, AsyncJob, AuditLog, ImageFingerprint, Webhook
 from security import decrypt_webhook_secret, record_audit_log, sign_webhook_payload, utcnow
 
 logger = logging.getLogger("kiranaflow.assessment_service")
@@ -210,10 +214,173 @@ def purge_expired_media_artifacts(
     return purged
 
 
+def _is_forbidden_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    return bool(
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+    )
+
+
+def validate_webhook_url(url: str, *, resolve_dns: bool = False) -> str:
+    """Enforce SSRF protections on registered & delivered webhook URLs."""
+    cleaned = (url or "").strip()
+    parsed = urlparse(cleaned)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("https", "http"):
+        raise ValueError("Webhook URL must use http:// or https://.")
+    if os.getenv("ENVIRONMENT", "").lower() == "production" and scheme != "https":
+        if os.getenv("ALLOW_HTTP_WEBHOOKS", "0") != "1":
+            raise ValueError("Production webhooks must use https://.")
+    if parsed.username or parsed.password:
+        raise ValueError("Webhook URL must not embed credentials.")
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise ValueError("Webhook URL must contain a valid hostname.")
+
+    allow_local = os.getenv("ALLOW_LOCAL_WEBHOOKS", "0") == "1"
+    if not allow_local:
+        if host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
+            raise ValueError(f"Blocked internal webhook hostname: {host}")
+        try:
+            ip_literal = ipaddress.ip_address(host)
+            if _is_forbidden_ip(ip_literal):
+                raise ValueError(f"Blocked non-public webhook IP target: {host}")
+        except ValueError as ve:
+            if str(ve).startswith("Blocked non-public"):
+                raise
+
+        if resolve_dns:
+            try:
+                infos = socket.getaddrinfo(host, parsed.port or (443 if scheme == "https" else 80))
+                for info in infos:
+                    ip_str = info[4][0].split("%", 1)[0]
+                    ip_obj = ipaddress.ip_address(ip_str)
+                    if _is_forbidden_ip(ip_obj):
+                        raise ValueError(f"Resolved webhook host {host} -> forbidden IP {ip_str}")
+            except OSError as exc:
+                raise ValueError(f"Unable to resolve webhook host {host}: {exc}") from exc
+
+    return cleaned
+
+
 def _default_post(url: str, *, content: bytes, headers: Dict[str, str], timeout: float = 5.0) -> Any:
     import httpx
 
+    validate_webhook_url(url, resolve_dns=True)
     return httpx.post(url, content=content, headers=headers, timeout=timeout)
+
+
+def enqueue_async_job(
+    db: Session,
+    *,
+    job_type: str,
+    tenant_id: Optional[str],
+    resource_id: str,
+    payload: Dict[str, Any],
+    delay_seconds: int = 0,
+    max_attempts: int = 3,
+) -> AsyncJob:
+    """Persist an idempotent durable background job for retry & restart recovery."""
+    now = utcnow()
+    job = AsyncJob(
+        id=f"kf_job_{uuid.uuid4().hex[:16]}",
+        job_type=job_type,
+        tenant_id=tenant_id,
+        resource_id=resource_id,
+        payload_json=payload,
+        status="queued",
+        attempts=0,
+        max_attempts=max_attempts,
+        run_after=now + timedelta(seconds=max(0, delay_seconds)),
+    )
+    db.add(job)
+    db.commit()
+    db.refresh(job)
+    return job
+
+
+def _deliver_single_webhook(
+    db: Session,
+    *,
+    hook: Webhook,
+    event_name: str,
+    delivery_id: str,
+    body_bytes: bytes,
+    queue_retry_on_fail: bool = True,
+) -> Dict[str, Any]:
+    sender = _WEBHOOK_POST_FN or _default_post
+    try:
+        secret = decrypt_webhook_secret(hook.secret_encrypted)
+    except Exception as e:
+        logger.warning(f"Failed decrypting webhook {hook.id}: {e}")
+        return {"webhook_id": hook.id, "event": event_name, "status_code": 0, "delivered": False}
+
+    sig_header, _ = sign_webhook_payload(secret, body_bytes)
+    headers = {
+        "Content-Type": "application/json",
+        "X-KiranaFlow-Signature": sig_header,
+        "X-KiranaFlow-Event": event_name,
+        "X-KiranaFlow-Delivery": delivery_id,
+    }
+
+    t0 = time.perf_counter()
+    status_code = 0
+    ok = False
+    err_msg = None
+    for _attempt in range(2):
+        try:
+            resp = sender(hook.url, content=body_bytes, headers=headers, timeout=5.0)
+            status_code = int(getattr(resp, "status_code", 200))
+            ok = 200 <= status_code < 300
+            if ok:
+                break
+        except Exception as exc:
+            err_msg = str(exc)
+
+    latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    record_audit_log(
+        db,
+        tenant_id=hook.tenant_id,
+        actor_type="webhook",
+        actor_id=hook.id,
+        action="webhook.delivered" if ok else "webhook.failed",
+        resource_type="webhook",
+        resource_id=hook.id,
+        details={
+            "event": event_name,
+            "url": hook.url,
+            "status_code": status_code,
+            "latency_ms": latency_ms,
+            "error": err_msg,
+        },
+    )
+
+    if not ok and queue_retry_on_fail:
+        enqueue_async_job(
+            db,
+            job_type="webhook_retry",
+            tenant_id=hook.tenant_id,
+            resource_id=hook.id,
+            payload={
+                "webhook_id": hook.id,
+                "event_name": event_name,
+                "delivery_id": delivery_id,
+                "body_json": body_bytes.decode("utf-8"),
+            },
+            delay_seconds=15,
+            max_attempts=3,
+        )
+
+    return {
+        "webhook_id": hook.id,
+        "event": event_name,
+        "status_code": status_code,
+        "delivered": ok,
+    }
 
 
 def dispatch_webhooks(
@@ -222,6 +389,7 @@ def dispatch_webhooks(
     tenant_id: str,
     event_name: str,
     payload: Dict[str, Any],
+    queue_retry_on_fail: bool = True,
 ) -> List[Dict[str, Any]]:
     """Sign (HMAC-SHA256) and deliver matching webhook events for a tenant."""
     hooks = (
@@ -232,12 +400,11 @@ def dispatch_webhooks(
     if not hooks:
         return []
 
-    sender = _WEBHOOK_POST_FN or _default_post
     delivery_results: List[Dict[str, Any]] = []
-
+    delivery_id = f"kf_dlv_{uuid.uuid4().hex[:16]}"
     envelope = {
         "event": event_name,
-        "delivery_id": f"kf_dlv_{uuid.uuid4().hex[:16]}",
+        "delivery_id": delivery_id,
         "timestamp": utcnow().isoformat(),
         "data": payload,
     }
@@ -247,62 +414,149 @@ def dispatch_webhooks(
         subscribed = hook.events_json or ["*"]
         if "*" not in subscribed and event_name not in subscribed:
             continue
-
-        try:
-            secret = decrypt_webhook_secret(hook.secret_encrypted)
-        except Exception as e:
-            logger.warning(f"Failed decrypting webhook {hook.id}: {e}")
-            continue
-
-        sig_header, _ = sign_webhook_payload(secret, body_bytes)
-        headers = {
-            "Content-Type": "application/json",
-            "X-KiranaFlow-Signature": sig_header,
-            "X-KiranaFlow-Event": event_name,
-            "X-KiranaFlow-Delivery": envelope["delivery_id"],
-        }
-
-        t0 = time.perf_counter()
-        status_code = 0
-        ok = False
-        err_msg = None
-        for attempt in range(2):
-            try:
-                resp = sender(hook.url, content=body_bytes, headers=headers, timeout=5.0)
-                status_code = int(getattr(resp, "status_code", 200))
-                ok = 200 <= status_code < 300
-                if ok:
-                    break
-            except Exception as exc:
-                err_msg = str(exc)
-
-        latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-        record_audit_log(
-            db,
-            tenant_id=tenant_id,
-            actor_type="webhook",
-            actor_id=hook.id,
-            action="webhook.delivered" if ok else "webhook.failed",
-            resource_type="webhook",
-            resource_id=hook.id,
-            details={
-                "event": event_name,
-                "url": hook.url,
-                "status_code": status_code,
-                "latency_ms": latency_ms,
-                "error": err_msg,
-            },
-        )
         delivery_results.append(
-            {
-                "webhook_id": hook.id,
-                "event": event_name,
-                "status_code": status_code,
-                "delivered": ok,
-            }
+            _deliver_single_webhook(
+                db,
+                hook=hook,
+                event_name=event_name,
+                delivery_id=delivery_id,
+                body_bytes=body_bytes,
+                queue_retry_on_fail=queue_retry_on_fail,
+            )
         )
 
     return delivery_results
+
+
+def process_pending_jobs(db: Session, *, max_jobs: int = 10) -> Dict[str, int]:
+    """Process due durable retry/recovery jobs safely with exponential backoff."""
+    now = utcnow()
+    due_jobs = (
+        db.query(AsyncJob)
+        .filter(AsyncJob.status == "queued", AsyncJob.run_after <= now)
+        .order_by(AsyncJob.created_at.asc())
+        .limit(max_jobs)
+        .all()
+    )
+    processed = 0
+    succeeded = 0
+    dead_lettered = 0
+
+    for job in due_jobs:
+        processed += 1
+        job.status = "running"
+        job.attempts = int(job.attempts or 0) + 1
+        job.updated_at = utcnow()
+        db.add(job)
+        db.commit()
+
+        ok = False
+        err_msg: Optional[str] = None
+        try:
+            if job.job_type == "webhook_retry":
+                payload = dict(job.payload_json or {})
+                hook = db.query(Webhook).filter(Webhook.id == payload.get("webhook_id")).first()
+                if hook is not None and hook.is_active:
+                    body_raw = str(payload.get("body_json") or "{}").encode("utf-8")
+                    res = _deliver_single_webhook(
+                        db,
+                        hook=hook,
+                        event_name=str(payload.get("event_name") or "assessment.completed"),
+                        delivery_id=str(payload.get("delivery_id") or job.id),
+                        body_bytes=body_raw,
+                        queue_retry_on_fail=False,
+                    )
+                    ok = bool(res.get("delivered"))
+                    if not ok:
+                        err_msg = f"HTTP {res.get('status_code')}"
+                else:
+                    ok = True  # Webhook removed or inactive — close retry cleanly
+        except Exception as exc:
+            err_msg = str(exc)
+
+        if ok:
+            job.status = "completed"
+            job.last_error = None
+            succeeded += 1
+        elif job.attempts >= job.max_attempts:
+            job.status = "dead_letter"
+            job.last_error = err_msg or "max_attempts_reached"
+            dead_lettered += 1
+            record_audit_log(
+                db,
+                tenant_id=job.tenant_id,
+                actor_type="system",
+                actor_id="durable_job_worker",
+                action="job.dead_letter",
+                resource_type="async_job",
+                resource_id=job.id,
+                details={"job_type": job.job_type, "resource_id": job.resource_id, "error": job.last_error},
+            )
+        else:
+            backoff = 15 * (2 ** job.attempts)
+            job.status = "queued"
+            job.last_error = err_msg
+            job.run_after = utcnow() + timedelta(seconds=backoff)
+
+        job.updated_at = utcnow()
+        db.add(job)
+        db.commit()
+
+    return {"processed": processed, "succeeded": succeeded, "dead_lettered": dead_lettered}
+
+
+def erase_assessment_media(
+    db: Session,
+    *,
+    assessment: Assessment,
+    report_thumbs_dir: Path,
+    actor_type: str,
+    actor_id: str,
+    purge_fingerprints: bool = False,
+) -> Dict[str, Any]:
+    """DPDP Right-to-Erasure: purge stored thumbnails (and optionally hashes) for an assessment."""
+    thumb_deleted = False
+    thumb_path = report_thumbs_dir / f"{assessment.id}.jpg"
+    if thumb_path.exists():
+        thumb_path.unlink(missing_ok=True)
+        thumb_deleted = True
+
+    fingerprints_removed = 0
+    if purge_fingerprints:
+        fingerprints_removed = (
+            db.query(ImageFingerprint)
+            .filter(ImageFingerprint.assessment_id == assessment.id)
+            .delete(synchronize_session=False)
+        )
+
+    erased_at = utcnow()
+    assessment.media_erased_at = erased_at
+    payload = dict(assessment.payload_json or {})
+    payload["media_erased_at"] = erased_at.isoformat()
+    assessment.payload_json = payload
+    db.add(assessment)
+    db.commit()
+
+    record_audit_log(
+        db,
+        tenant_id=assessment.tenant_id,
+        actor_type=actor_type,
+        actor_id=actor_id,
+        action="dpdp.media_erased",
+        resource_type="assessment",
+        resource_id=assessment.id,
+        details={
+            "thumb_deleted": thumb_deleted,
+            "fingerprints_removed": fingerprints_removed,
+            "purge_fingerprints": purge_fingerprints,
+        },
+    )
+    return {
+        "assessment_id": assessment.id,
+        "thumb_deleted": thumb_deleted,
+        "fingerprints_removed": fingerprints_removed,
+        "media_erased_at": erased_at.isoformat(),
+    }
 
 
 def format_v1_assessment_payload(assessment: Assessment) -> Dict[str, Any]:
@@ -373,6 +627,13 @@ def format_v1_assessment_payload(assessment: Assessment) -> Dict[str, Any]:
         "bank_analysis": payload.get("bank_analysis"),
         "payment_reconciliation": payload.get("payment_reconciliation"),
         "video_analysis": payload.get("video_analysis"),
+        "consent_id": getattr(assessment, "consent_id", None),
+        "consent_granted": bool(getattr(assessment, "consent_granted", True)),
+        "media_erased_at": (
+            assessment.media_erased_at.isoformat()
+            if getattr(assessment, "media_erased_at", None)
+            else payload.get("media_erased_at")
+        ),
         "model_version": assessment.model_version,
         "created_at": assessment.created_at.isoformat() if assessment.created_at else None,
         "completed_at": assessment.completed_at.isoformat() if assessment.completed_at else None,

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 import logging
+import os
 import re
 import shutil
 import time
@@ -25,9 +26,10 @@ from PIL import Image
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 
-from assessment_service import purge_expired_media_artifacts
+from assessment_service import process_pending_jobs, purge_expired_media_artifacts
 from calibration import apply_dynamic_confidence_calibration
 from db import get_engine, get_session_factory, init_db
+from privacy import blur_faces_in_pil_image
 from routers_v1 import router as v1_router
 
 try:
@@ -134,6 +136,16 @@ async def lifespan(_app: FastAPI):
     logger.info("KiranaFlow AI backend starting up...")
     init_db()
     purge_expired_media_artifacts(TEMP_UPLOADS_DIR, REPORT_THUMBS_DIR)
+    try:
+        sess = get_session_factory()()
+        try:
+            job_stats = process_pending_jobs(sess, max_jobs=10)
+            if job_stats["processed"] > 0:
+                logger.info(f"Recovered startup async jobs: {job_stats}")
+        finally:
+            sess.close()
+    except Exception as _je:
+        logger.warning(f"Startup job recovery skipped: {_je}")
     logger.info("SQLAlchemy schema verified & DPDP TTL sweep complete.")
     yield
 
@@ -362,8 +374,8 @@ def _save_upload(upload: UploadFile, dest: Path) -> Path:
     return dest
 
 
-def _save_report_thumbnail(src_image_path: str, session_id: str) -> None:
-    """Save a small storefront thumbnail for /generate_report and purge stale thumbnails."""
+def _save_report_thumbnail(src_image_path: str, session_id: str) -> int:
+    """Save a PII-blurred storefront thumbnail for /generate_report and purge stale thumbnails."""
     now = time.time()
     for p in REPORT_THUMBS_DIR.glob("*.jpg"):
         try:
@@ -375,9 +387,12 @@ def _save_report_thumbnail(src_image_path: str, session_id: str) -> None:
         with Image.open(src_image_path) as im:
             thumb = im.convert("RGB")
             thumb.thumbnail((512, 512))
-            thumb.save(REPORT_THUMBS_DIR / f"{session_id}.jpg", format="JPEG", quality=85)
+            blurred_thumb, faces_blurred = blur_faces_in_pil_image(thumb)
+            blurred_thumb.save(REPORT_THUMBS_DIR / f"{session_id}.jpg", format="JPEG", quality=85)
+            return faces_blurred
     except Exception as e:
         logger.debug(f"[{session_id}] Could not create report thumbnail: {e}")
+        return 0
 
 
 def _get_geo_data(lat: Optional[float], lon: Optional[float], city_name: Optional[str] = None) -> Dict[str, Any]:
@@ -797,6 +812,8 @@ def execute_underwriting_session(
     retain_thumbnail: bool = True,
     calibration_db: Optional[Any] = None,
     calibration_tenant_id: Optional[str] = None,
+    consent_granted: bool = True,
+    consent_id: Optional[str] = None,
 ) -> Tuple[PredictionResponse, Dict[str, Any]]:
     """Shared fail-closed underwriting pipeline used by both /predict and /v1/assessments."""
     # ── Step 1: Pixel & File Integrity Pre-Check ──────────────────────────
@@ -967,12 +984,25 @@ def execute_underwriting_session(
         ocr_bill_amount,
         inventory_days=inventory_days,
     )
+    bank_trust = 1.0
+    bank_tamper_signals: List[str] = list(bank_data.get("tamper_signals") or [])
+    if bank_data.get("tamper_suspected"):
+        if "BANK_STATEMENT_TAMPER_SUSPECTED" not in bank_tamper_signals:
+            bank_tamper_signals.append("BANK_STATEMENT_TAMPER_SUSPECTED")
+        if any("SUSPICIOUS_PDF_PRODUCER" in s for s in bank_tamper_signals):
+            bank_trust = 0.15
+        elif bank_data.get("balance_continuity_ok") is False:
+            bank_trust = 0.40
+        else:
+            bank_trust = 0.25
+
     fraud_flags: List[str] = list(fraud_check["flags"])
     for extra in (
         exif_audit.get("flags", [])
         + dup_audit.get("flags", [])
         + video_res.get("flags", [])
         + extra_doc_flags
+        + bank_tamper_signals
     ):
         if extra not in fraud_flags:
             fraud_flags.append(extra)
@@ -988,7 +1018,7 @@ def execute_underwriting_session(
         stock_trust = min(stock_trust, 0.55)
 
     trust_score = round(
-        max(0.0, min(exif_trust, dup_trust, video_trust, stock_trust, payment_trust)),
+        max(0.0, min(exif_trust, dup_trust, video_trust, stock_trust, payment_trust, bank_trust)),
         3,
     )
     fraud_veto = bool(
@@ -1005,6 +1035,7 @@ def execute_underwriting_session(
             + dup_audit.get("flags", [])
             + video_res.get("flags", [])
             + extra_doc_flags
+            + bank_tamper_signals
         )
     ]
     if any("staging" in f.lower() for f in fraud_flags):
@@ -1113,13 +1144,16 @@ def execute_underwriting_session(
         monthly_revenue_range = [rev_min, rev_max]
         monthly_income_range = [inc_min, inc_max]
 
+    faces_blurred = 0
     if retain_thumbnail and image_paths:
-        _save_report_thumbnail(image_paths[0], session_id)
+        faces_blurred = _save_report_thumbnail(image_paths[0], session_id)
 
     data_provenance = {
         "geo_source": geo_data.get("geo_source", "fallback"),
         "ocr_status": ocr_status,
         "bank_parser_status": bank_data.get("status", "not_provided"),
+        "bank_tamper_suspected": bool(bank_data.get("tamper_suspected", False)),
+        "bank_balance_continuity_ok": bank_data.get("balance_continuity_ok"),
         "payment_reconciliation": payment_recon.get("status", "not_provided"),
         "video_status": video_res.get("status", "not_provided"),
         "vision_model": Path(str(vision.get("model_path") or "best.onnx")).name,
@@ -1131,6 +1165,9 @@ def execute_underwriting_session(
         "calibration_multiplier": cal_meta.get("confidence_multiplier", 1.0),
         "calibration_samples": cal_meta.get("sample_count", 0),
         "vision_valuation_mode": vision.get("calibration_note", "uncalibrated_unit_proxy_120_inr"),
+        "faces_blurred": faces_blurred,
+        "consent_granted": bool(consent_granted),
+        "consent_id": consent_id,
     }
 
     resp = PredictionResponse(
@@ -1203,6 +1240,8 @@ async def predict(
     receivable_days: Optional[float] = Form(None, description="Working capital: receivable days"),
     payable_days: Optional[float] = Form(None, description="Working capital: payable days"),
     shop_video: Optional[UploadFile] = File(None, description="Optional 1-minute shop video (MP4/MOV/AVI/MKV)"),
+    consent_granted: bool = Form(True, description="DPDP merchant consent confirmation"),
+    consent_id: Optional[str] = Form(None, description="Client DPDP consent receipt ID"),
 ):
     """Main underwriting endpoint with Stage-1 gatekeeper and hard fraud vetos."""
     if len(store_photos) < 3:
@@ -1310,6 +1349,8 @@ async def predict(
                 retain_thumbnail=True,
                 calibration_db=cal_db,
                 calibration_tenant_id=None,
+                consent_granted=consent_granted,
+                consent_id=consent_id,
             )
             return resp
         finally:

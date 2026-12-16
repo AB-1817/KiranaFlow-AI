@@ -104,6 +104,11 @@ export interface DataProvenance {
   calibration_multiplier?: number
   calibration_samples?: number
   vision_valuation_mode?: string
+  bank_tamper_suspected?: boolean
+  bank_balance_continuity_ok?: boolean | null
+  faces_blurred?: number
+  consent_granted?: boolean
+  consent_id?: string | null
 }
 
 export interface PredictionResponse {
@@ -273,4 +278,30 @@ export interface B2BAuditLogEntry {
   resource_id: string
   details: Record<string, any>
   created_at: string | null
+}
+
+export interface OperatorUserInfo {
+  user_id: string
+  tenant_id: string | null
+  email: string
+  full_name: string
+  role: 'viewer' | 'credit_analyst' | 'senior_underwriter' | 'tenant_admin' | 'platform_admin' | string
+  is_active?: boolean
+  scopes?: string[]
+  last_login_at?: string | null
+  created_at?: string
+}
+
+export interface OverrideRequestInfo {
+  request_id: string
+  assessment_id: string
+  proposed_status: 'AUTO_APPROVE' | 'MANUAL_REVIEW' | 'REJECTED_FRAUD' | string
+  notes: string
+  status: 'pending' | 'approved' | 'rejected' | string
+  requested_by_actor_id: string
+  requested_by_role: string
+  reviewed_by_actor_id: string | null
+  review_notes: string | null
+  created_at: string
+  reviewed_at: string | null
 }

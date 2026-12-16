@@ -7,6 +7,8 @@ import {
   B2BAuditLogEntry,
   GatekeeperRejectionDetail,
   HealthStatus,
+  OperatorUserInfo,
+  OverrideRequestInfo,
   PredictionResponse,
   TenantInfo,
   UsageMetricsResponse,
@@ -14,6 +16,15 @@ import {
 } from '@/types'
 
 export const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'
+
+function buildCredentialHeaders(tokenOrKey: string): Record<string, string> {
+  const clean = tokenOrKey.trim()
+  if (!clean) return {}
+  if (clean.startsWith('kf_live_') || clean.startsWith('kf_test_')) {
+    return { 'X-API-Key': clean }
+  }
+  return { Authorization: `Bearer ${clean}` }
+}
 
 export class ApiRequestError extends Error {
   status: number
@@ -69,6 +80,8 @@ export async function submitPrediction(
     apiKey?: string | null
     externalRefId?: string
     idempotencyKey?: string
+    consentGranted?: boolean
+    consentId?: string
   }
 ): Promise<PredictionResponse> {
   const formData = new FormData()
@@ -85,12 +98,14 @@ export async function submitPrediction(
   if (receivableDays !== undefined && !Number.isNaN(receivableDays)) formData.append('receivable_days', receivableDays.toString())
   if (payableDays !== undefined && !Number.isNaN(payableDays)) formData.append('payable_days', payableDays.toString())
   if (options?.externalRefId) formData.append('external_ref_id', options.externalRefId)
+  if (options?.consentGranted !== undefined) formData.append('consent_granted', String(options.consentGranted))
+  if (options?.consentId) formData.append('consent_id', options.consentId)
 
   const useB2B = Boolean(options?.apiKey && options.apiKey.trim())
   const url = useB2B ? `${API_BASE_URL}/v1/assessments` : `${API_BASE_URL}/predict`
   const headers: Record<string, string> = {}
   if (useB2B && options?.apiKey) {
-    headers['X-API-Key'] = options.apiKey.trim()
+    Object.assign(headers, buildCredentialHeaders(options.apiKey))
     if (options.idempotencyKey) {
       headers['Idempotency-Key'] = options.idempotencyKey
     }
@@ -137,7 +152,7 @@ export async function downloadReport(predictionData: PredictionResponse, apiKey?
   let response: Response
   if (apiKey && predictionData.assessment_id) {
     response = await fetch(`${API_BASE_URL}/v1/assessments/${predictionData.assessment_id}/report.pdf`, {
-      headers: { 'X-API-Key': apiKey.trim() },
+      headers: buildCredentialHeaders(apiKey),
     })
   } else {
     response = await fetch(`${API_BASE_URL}/generate_report`, {
@@ -236,7 +251,7 @@ export async function revokeApiKey(adminToken: string, keyId: string, apiKey?: s
 
 export async function listV1Assessments(apiKey: string, limit = 50): Promise<any[]> {
   const res = await fetch(`${API_BASE_URL}/v1/assessments?limit=${limit}`, {
-    headers: { 'X-API-Key': apiKey.trim() },
+    headers: buildCredentialHeaders(apiKey),
     cache: 'no-store',
   })
   if (!res.ok) throw await parseErrorResponse(res)
@@ -246,7 +261,7 @@ export async function listV1Assessments(apiKey: string, limit = 50): Promise<any
 
 export async function getV1Usage(apiKey: string): Promise<UsageMetricsResponse> {
   const res = await fetch(`${API_BASE_URL}/v1/usage`, {
-    headers: { 'X-API-Key': apiKey.trim() },
+    headers: buildCredentialHeaders(apiKey),
     cache: 'no-store',
   })
   if (!res.ok) throw await parseErrorResponse(res)
@@ -255,7 +270,7 @@ export async function getV1Usage(apiKey: string): Promise<UsageMetricsResponse> 
 
 export async function downloadUsageCsv(apiKey: string): Promise<void> {
   const res = await fetch(`${API_BASE_URL}/v1/usage?format=csv`, {
-    headers: { 'X-API-Key': apiKey.trim() },
+    headers: buildCredentialHeaders(apiKey),
   })
   if (!res.ok) throw await parseErrorResponse(res)
   const blob = await res.blob()
@@ -269,9 +284,9 @@ export async function downloadUsageCsv(apiKey: string): Promise<void> {
   window.URL.revokeObjectURL(url)
 }
 
-export async function getV1AuditLogs(apiKey: string, limit = 100): Promise<B2BAuditLogEntry[]> {
+export async function getV1AuditLogs(apiKeyOrJwt: string, limit = 100): Promise<B2BAuditLogEntry[]> {
   const res = await fetch(`${API_BASE_URL}/v1/audit-logs?limit=${limit}`, {
-    headers: { 'X-API-Key': apiKey.trim() },
+    headers: buildCredentialHeaders(apiKeyOrJwt),
     cache: 'no-store',
   })
   if (!res.ok) throw await parseErrorResponse(res)
@@ -285,7 +300,7 @@ export async function registerWebhook(
 ): Promise<WebhookInfo> {
   const res = await fetch(`${API_BASE_URL}/v1/webhooks`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-API-Key': apiKey.trim() },
+    headers: { 'Content-Type': 'application/json', ...buildCredentialHeaders(apiKey) },
     body: JSON.stringify(payload),
   })
   if (!res.ok) throw await parseErrorResponse(res)
@@ -294,7 +309,7 @@ export async function registerWebhook(
 
 export async function listWebhooks(apiKey: string): Promise<WebhookInfo[]> {
   const res = await fetch(`${API_BASE_URL}/v1/webhooks`, {
-    headers: { 'X-API-Key': apiKey.trim() },
+    headers: buildCredentialHeaders(apiKey),
     cache: 'no-store',
   })
   if (!res.ok) throw await parseErrorResponse(res)
@@ -305,21 +320,124 @@ export async function listWebhooks(apiKey: string): Promise<WebhookInfo[]> {
 export async function deleteWebhook(apiKey: string, webhookId: string): Promise<void> {
   const res = await fetch(`${API_BASE_URL}/v1/webhooks/${encodeURIComponent(webhookId)}`, {
     method: 'DELETE',
-    headers: { 'X-API-Key': apiKey.trim() },
+    headers: buildCredentialHeaders(apiKey),
   })
   if (!res.ok) throw await parseErrorResponse(res)
 }
 
 export async function overrideV1Assessment(
-  apiKey: string,
+  apiKeyOrJwt: string,
   assessmentId: string,
   decisionStatus: 'AUTO_APPROVE' | 'MANUAL_REVIEW' | 'REJECTED_FRAUD',
   notes: string
 ): Promise<any> {
   const res = await fetch(`${API_BASE_URL}/v1/assessments/${encodeURIComponent(assessmentId)}/override`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-API-Key': apiKey.trim() },
+    headers: { 'Content-Type': 'application/json', ...buildCredentialHeaders(apiKeyOrJwt) },
     body: JSON.stringify({ decision_status: decisionStatus, notes }),
+  })
+  if (!res.ok) throw await parseErrorResponse(res)
+  return res.json()
+}
+
+export async function loginOperator(
+  email: string,
+  password: string
+): Promise<{ access_token: string; token_type: string; user: OperatorUserInfo }> {
+  const res = await fetch(`${API_BASE_URL}/v1/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email, password }),
+  })
+  if (!res.ok) throw await parseErrorResponse(res)
+  return res.json()
+}
+
+export async function createOperatorUser(
+  adminToken: string,
+  payload: { email: string; full_name: string; password: string; role: string; tenant_id?: string },
+  bearerOrKey?: string
+): Promise<OperatorUserInfo> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+  if (adminToken) headers['X-Admin-Token'] = adminToken
+  if (bearerOrKey) Object.assign(headers, buildCredentialHeaders(bearerOrKey))
+  const res = await fetch(`${API_BASE_URL}/v1/auth/users`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(payload),
+  })
+  if (!res.ok) throw await parseErrorResponse(res)
+  return res.json()
+}
+
+export async function listOperatorUsers(
+  adminToken: string,
+  tenantId?: string,
+  bearerOrKey?: string
+): Promise<OperatorUserInfo[]> {
+  const headers: Record<string, string> = {}
+  if (adminToken) headers['X-Admin-Token'] = adminToken
+  if (bearerOrKey) Object.assign(headers, buildCredentialHeaders(bearerOrKey))
+  const q = tenantId ? `?tenant_id=${encodeURIComponent(tenantId)}` : ''
+  const res = await fetch(`${API_BASE_URL}/v1/auth/users${q}`, { headers, cache: 'no-store' })
+  if (!res.ok) throw await parseErrorResponse(res)
+  const data = await res.json()
+  return data.users ?? []
+}
+
+export async function proposeV1Override(
+  authToken: string,
+  assessmentId: string,
+  decisionStatus: 'AUTO_APPROVE' | 'MANUAL_REVIEW' | 'REJECTED_FRAUD',
+  notes: string
+): Promise<OverrideRequestInfo> {
+  const res = await fetch(`${API_BASE_URL}/v1/assessments/${encodeURIComponent(assessmentId)}/override-requests`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...buildCredentialHeaders(authToken) },
+    body: JSON.stringify({ decision_status: decisionStatus, notes }),
+  })
+  if (!res.ok) throw await parseErrorResponse(res)
+  return res.json()
+}
+
+export async function listV1OverrideRequests(
+  authToken: string,
+  status?: 'pending' | 'approved' | 'rejected'
+): Promise<OverrideRequestInfo[]> {
+  const q = status ? `?status=${encodeURIComponent(status)}` : ''
+  const res = await fetch(`${API_BASE_URL}/v1/override-requests${q}`, {
+    headers: buildCredentialHeaders(authToken),
+    cache: 'no-store',
+  })
+  if (!res.ok) throw await parseErrorResponse(res)
+  const data = await res.json()
+  return data.override_requests ?? []
+}
+
+export async function reviewV1OverrideRequest(
+  authToken: string,
+  requestId: string,
+  action: 'approve' | 'reject',
+  reviewNotes: string
+): Promise<any> {
+  const res = await fetch(`${API_BASE_URL}/v1/override-requests/${encodeURIComponent(requestId)}/review`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...buildCredentialHeaders(authToken) },
+    body: JSON.stringify({ action, review_notes: reviewNotes }),
+  })
+  if (!res.ok) throw await parseErrorResponse(res)
+  return res.json()
+}
+
+export async function deleteAssessmentMedia(
+  authToken: string,
+  assessmentId: string,
+  purgeFingerprints = false
+): Promise<any> {
+  const q = purgeFingerprints ? '?purge_fingerprints=true' : ''
+  const res = await fetch(`${API_BASE_URL}/v1/assessments/${encodeURIComponent(assessmentId)}/media${q}`, {
+    method: 'DELETE',
+    headers: buildCredentialHeaders(authToken),
   })
   if (!res.ok) throw await parseErrorResponse(res)
   return res.json()

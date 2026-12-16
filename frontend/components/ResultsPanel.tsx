@@ -181,8 +181,18 @@ export default function ResultsPanel({ result, apiKey }: Props) {
       {tab === 'Results' && <>
 
       {/* ── Provenance & Honest Calibration Banners ── */}
-      {(geoSource === 'fallback' || prov.ocr_status === 'binary_missing' || prov.ocr_status === 'ocr_unavailable') && (
+      {(geoSource === 'fallback' || prov.ocr_status === 'binary_missing' || prov.ocr_status === 'ocr_unavailable' || prov.bank_tamper_suspected) && (
         <div className="space-y-2">
+          {prov.bank_tamper_suspected && (
+            <div className="rounded-xl border border-red-500/40 bg-red-500/[0.10] px-4 py-2.5 flex items-center justify-between gap-3">
+              <p className="text-xs text-red-300 font-medium">
+                <strong>Bank Statement Forensic Alert:</strong> PDF editor metadata or running-balance discontinuity detected on submitted statement.
+              </p>
+              <span className="text-[10px] font-mono font-bold uppercase px-2 py-0.5 rounded bg-red-500/20 text-red-200 border border-red-500/40 flex-shrink-0">
+                tamper_suspected
+              </span>
+            </div>
+          )}
           {geoSource === 'fallback' && (
             <div className="rounded-xl border border-amber-500/30 bg-amber-500/[0.08] px-4 py-2.5 flex items-center justify-between gap-3">
               <p className="text-xs text-amber-300 font-medium">
