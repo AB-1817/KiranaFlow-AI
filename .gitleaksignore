@@ -1,0 +1,5 @@
+# False positives, checked by hand: an empty setting, a made-up test key, a YOUR_API_KEY placeholder.
+2a6e1e08d5fe17c30464bba32bc480431bf7e655:.env.example:generic-api-key:35
+6e2c4a7622e69cff6efc1412eab44b7a6f3d71da:.env.example:generic-api-key:35
+706be8b2063a6a14613cc53e8dfb909c2bad405c:backend/tests/test_phase3_b2b_api.py:generic-api-key:177
+706be8b2063a6a14613cc53e8dfb909c2bad405c:frontend/app/console/page.tsx:curl-auth-header:30

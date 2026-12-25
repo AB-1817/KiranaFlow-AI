@@ -15,7 +15,7 @@ for extra in (BACKEND_DIR, BACKEND_DIR / "scripts"):
 
 import api  # noqa: E402
 import check_alerts  # noqa: E402
-from db import configure_database, init_db  # noqa: E402
+from db import configure_database, resolve_database_url, init_db  # noqa: E402
 
 HEALTHY = {
     "queued_jobs": 0,
@@ -68,3 +68,9 @@ def test_inference_threads_follow_the_container_cpu_limit(tmp_path: Path, monkey
     assert cpu_limit(tmp_path / "missing") == 0
     monkeypatch.setenv("ORT_NUM_THREADS", "4")
     assert cpu_limit(cpu_max) == 4
+
+
+@pytest.mark.parametrize("given", ["postgres://u:p@h/d", "postgresql://u:p@h/d", "postgresql+psycopg2://u:p@h/d"])
+def test_hosted_postgres_addresses_use_the_installed_driver(given: str, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("DATABASE_URL", given)
+    assert resolve_database_url() == "postgresql+psycopg2://u:p@h/d"
