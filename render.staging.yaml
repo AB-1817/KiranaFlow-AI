@@ -1,0 +1,97 @@
+# Staging: create a second Render Blueprint from this file. It deploys when CI passes on main.
+# Use its own storage bucket and no real borrower data. Plans below cost money.
+databases:
+  - name: kiranaflow-staging-db
+    plan: basic-256mb
+    databaseName: kiranaflow_staging
+    user: kiranaflow_staging
+
+services:
+  - type: web
+    name: kiranaflow-staging-api
+    runtime: docker
+    rootDir: backend
+    dockerfilePath: ./Dockerfile
+    plan: standard
+    healthCheckPath: /health/ready
+    autoDeployTrigger: checksPass
+    branch: main
+    envVars:
+      - key: ENVIRONMENT
+        value: staging
+      - key: DATABASE_URL
+        fromDatabase:
+          name: kiranaflow-staging-db
+          property: connectionString
+      - key: KIRANAFLOW_ADMIN_TOKEN
+        generateValue: true
+      - key: KIRANAFLOW_MASTER_KEY
+        generateValue: true
+      - key: DPDP_MEDIA_TTL_SECONDS
+        value: "3600"
+      - key: CORS_ALLOWED_ORIGINS
+        sync: false
+      - key: MONITOR_TOKEN
+        generateValue: true
+      # Render's proxy adds the client address to X-Forwarded-For.
+      - key: TRUSTED_PROXY_HOPS
+        value: "1"
+      - key: ASSESSMENT_QUEUE
+        value: worker
+      - key: SIGLIP_MODEL_URL
+        sync: false
+      - key: SIGLIP_MODEL_SHA256
+        sync: false
+      - key: STORAGE_BUCKET
+        sync: false
+      - key: STORAGE_ENDPOINT_URL
+        sync: false
+      - key: STORAGE_REGION
+        sync: false
+      - key: STORAGE_ACCESS_KEY_ID
+        sync: false
+      - key: STORAGE_SECRET_ACCESS_KEY
+        sync: false
+      - key: SENTRY_DSN
+        sync: false
+
+  - type: worker
+    name: kiranaflow-staging-worker
+    runtime: docker
+    rootDir: backend
+    dockerfilePath: ./Dockerfile
+    dockerCommand: python worker.py
+    autoDeployTrigger: checksPass
+    branch: main
+    plan: standard
+    envVars:
+      - key: ENVIRONMENT
+        value: staging
+      - key: DATABASE_URL
+        fromDatabase:
+          name: kiranaflow-staging-db
+          property: connectionString
+      # Must match the web service: it decrypts webhook secrets.
+      - key: KIRANAFLOW_MASTER_KEY
+        fromService:
+          type: web
+          name: kiranaflow-staging-api
+          envVarKey: KIRANAFLOW_MASTER_KEY
+      - key: DPDP_MEDIA_TTL_SECONDS
+        value: "3600"
+      - key: SIGLIP_MODEL_URL
+        fromService: {type: web, name: kiranaflow-staging-api, envVarKey: SIGLIP_MODEL_URL}
+      - key: SIGLIP_MODEL_SHA256
+        fromService: {type: web, name: kiranaflow-staging-api, envVarKey: SIGLIP_MODEL_SHA256}
+      - key: STORAGE_BUCKET
+        fromService: {type: web, name: kiranaflow-staging-api, envVarKey: STORAGE_BUCKET}
+      - key: STORAGE_ENDPOINT_URL
+        fromService: {type: web, name: kiranaflow-staging-api, envVarKey: STORAGE_ENDPOINT_URL}
+      - key: STORAGE_REGION
+        fromService: {type: web, name: kiranaflow-staging-api, envVarKey: STORAGE_REGION}
+      - key: STORAGE_ACCESS_KEY_ID
+        fromService: {type: web, name: kiranaflow-staging-api, envVarKey: STORAGE_ACCESS_KEY_ID}
+      - key: STORAGE_SECRET_ACCESS_KEY
+        fromService: {type: web, name: kiranaflow-staging-api, envVarKey: STORAGE_SECRET_ACCESS_KEY}
+      - key: SENTRY_DSN
+        fromService: {type: web, name: kiranaflow-staging-api, envVarKey: SENTRY_DSN}

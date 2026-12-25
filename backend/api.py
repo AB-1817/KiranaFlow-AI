@@ -6,6 +6,7 @@ Run with:
 
 from __future__ import annotations
 
+import hmac
 import logging
 import os
 import shutil
@@ -15,12 +16,13 @@ from pathlib import Path
 from typing import List, Optional
 
 import uvicorn
-from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 
+import ops
 import storage
 from assessment_service import process_pending_jobs, purge_expired_media_artifacts
 from capture import consume_capture_token, issue_capture_token, release_capture_token
@@ -41,6 +43,7 @@ from gatekeeper import (
 )
 from observability import RequestIdMiddleware, configure_error_alerts, configure_logging
 from privacy import face_blur_available
+from security import verify_admin_token
 from sizing import (
     STORE_CATEGORIES,
 )
@@ -181,6 +184,25 @@ async def health():
         "pdf_available": pdf_ready,
         "gatekeeper": get_gatekeeper_status(),
     }
+
+
+@app.get("/ops/status")
+def ops_status(
+    x_monitor_token: Optional[str] = Header(default=None),
+    x_admin_token: Optional[str] = Header(default=None),
+):
+    """Counts only, for the alert check. MONITOR_TOKEN grants nothing else."""
+    monitor = os.getenv("MONITOR_TOKEN", "").strip()
+    allowed = verify_admin_token(x_admin_token) or bool(
+        monitor and x_monitor_token and hmac.compare_digest(x_monitor_token, monitor)
+    )
+    if not allowed:
+        raise HTTPException(401, {"error": "UNAUTHORIZED"})
+    db = get_session_factory()()
+    try:
+        return ops.snapshot(db)
+    finally:
+        db.close()
 
 
 @app.get("/health/live")

@@ -1,0 +1,29 @@
+name: Monitor
+
+# Set the MONITOR_URL, MONITOR_TOKEN and ALERT_WEBHOOK_URL repository secrets to turn this on.
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+    inputs:
+      test_alert:
+        description: Send a test alert
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      MONITOR_URL: ${{ secrets.MONITOR_URL }}
+      MONITOR_TOKEN: ${{ secrets.MONITOR_TOKEN }}
+      ALERT_WEBHOOK_URL: ${{ secrets.ALERT_WEBHOOK_URL }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check service
+        if: env.MONITOR_URL != ''
+        run: python backend/scripts/check_alerts.py ${{ inputs.test_alert && '--test' || '' }}

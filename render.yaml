@@ -15,6 +15,8 @@ services:
     dockerfilePath: ./Dockerfile
     plan: standard
     healthCheckPath: /health/ready
+    # Promote by hand after checking staging.
+    autoDeployTrigger: off
     envVars:
       - key: ENVIRONMENT
         value: production
@@ -30,6 +32,8 @@ services:
         value: "3600"
       - key: CORS_ALLOWED_ORIGINS
         sync: false
+      - key: MONITOR_TOKEN
+        generateValue: true
       # Render's proxy adds the client address to X-Forwarded-For.
       - key: TRUSTED_PROXY_HOPS
         value: "1"
@@ -58,6 +62,7 @@ services:
     rootDir: backend
     dockerfilePath: ./Dockerfile
     dockerCommand: python worker.py
+    autoDeployTrigger: off
     plan: standard
     envVars:
       - key: ENVIRONMENT

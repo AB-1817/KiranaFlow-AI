@@ -28,6 +28,8 @@ jobs:
           - phase5_onnx_deploy
           - phase6_calibration_pilot
           - phase7_enterprise_hardening
+          - accounts
+          - operations
           - security_controls
           - reliability
           - fairness
@@ -98,3 +100,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: docker build -t kiranaflow-backend backend
+
+  security:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      # CVE-2026-137940: Pillow has no fixed release yet, and this project does not use ImageMath.
+      - name: Python dependencies
+        run: |
+          pip install pip-audit
+          pip-audit -r backend/requirements.lock --no-deps --disable-pip --ignore-vuln CVE-2026-137940
+      - name: Frontend dependencies
+        working-directory: frontend
+        run: npm audit --audit-level=high
+      - name: Secrets in history
+        run: docker run --rm -v "$PWD:/repo" zricethezav/gitleaks:v8.24.2 git /repo --redact --no-banner

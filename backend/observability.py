@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from app_config import is_local_env
+import collections
 import contextvars
 import json
 import logging
@@ -12,6 +13,16 @@ import uuid
 
 request_id_var: contextvars.ContextVar[str] = contextvars.ContextVar("request_id", default="-")
 logger = logging.getLogger("kiranaflow.request")
+
+_ERROR_WINDOW_SECONDS = 300
+_recent: collections.deque = collections.deque(maxlen=10_000)  # (time, is_server_error)
+
+
+def request_counts() -> tuple[int, int]:
+    """Requests and 5xx responses in this process over the last five minutes."""
+    cutoff = time.monotonic() - _ERROR_WINDOW_SECONDS
+    window = [failed for at, failed in list(_recent) if at >= cutoff]
+    return len(window), sum(window)
 
 
 class JsonFormatter(logging.Formatter):
@@ -85,4 +96,6 @@ class RequestIdMiddleware:
         finally:
             elapsed = round((time.perf_counter() - started) * 1000, 1)
             logger.info(f"{scope['method']} {scope['path']} {status} {elapsed}ms")
+            if not scope["path"].startswith(("/health", "/ops")):
+                _recent.append((time.monotonic(), status >= 500))
             request_id_var.reset(token)
