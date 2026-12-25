@@ -26,7 +26,7 @@ WORKDIR /app
 COPY requirements.lock ./
 RUN pip install --upgrade pip && pip install -r requirements.lock
 
-COPY . .
+COPY --chown=kiranaflow:kiranaflow . .
 
 # The SigLIP encoder is too large for git. It is fetched at build time and checksum-verified.
 # Without it, production refuses assessments (see /health/ready).
@@ -38,7 +38,7 @@ RUN if [ -n "$SIGLIP_MODEL_URL" ]; then \
     fi
 
 RUN mkdir -p /app/data /app/temp_uploads /app/temp_uploads/_report_thumbs /app/.osm_cache /app/.ultralytics_cache \
-    && chown -R kiranaflow:kiranaflow /app /home/kiranaflow
+    && chown kiranaflow:kiranaflow /app /app/data /app/temp_uploads /app/temp_uploads/_report_thumbs /app/.osm_cache /app/.ultralytics_cache
 
 USER kiranaflow
 

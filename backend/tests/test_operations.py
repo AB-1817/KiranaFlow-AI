@@ -54,3 +54,17 @@ def test_each_failure_raises_its_own_alert():
     ):
         found = check_alerts.problems(200, {**HEALTHY, **change})
         assert len(found) == 1 and found[0].startswith(tag), (change, found)
+
+
+def test_inference_threads_follow_the_container_cpu_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """One thread per host core inside a 1 CPU container made an assessment about 12 times slower."""
+    from onnx_yolo import cpu_limit
+
+    monkeypatch.delenv("ORT_NUM_THREADS", raising=False)
+    cpu_max = tmp_path / "cpu.max"
+    for contents, expected in (("100000 100000", 1), ("250000 100000", 2), ("50000 100000", 1), ("max 100000", 0)):
+        cpu_max.write_text(contents)
+        assert cpu_limit(cpu_max) == expected, contents
+    assert cpu_limit(tmp_path / "missing") == 0
+    monkeypatch.setenv("ORT_NUM_THREADS", "4")
+    assert cpu_limit(cpu_max) == 4

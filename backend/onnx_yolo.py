@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 from typing import Any, List, Optional, Tuple
 
@@ -117,6 +118,32 @@ def _nms_numpy(boxes: np.ndarray, scores: np.ndarray, iou_thresh: float = 0.45, 
     return keep
 
 
+def cpu_limit(cpu_max: Path = Path("/sys/fs/cgroup/cpu.max")) -> int:
+    """CPUs this process may use, or 0 when nothing limits it.
+
+    ONNX Runtime starts one thread per host core. Inside a container limited to
+    fewer CPUs those threads fight each other and inference slows many times over.
+    ORT_NUM_THREADS overrides the value read from the container.
+    """
+    override = os.environ.get("ORT_NUM_THREADS", "")
+    if override.isdigit():
+        return int(override)
+    try:
+        quota, period = cpu_max.read_text().split()
+        return max(1, int(quota) // int(period))
+    except (OSError, ValueError):  # not Linux, or quota is "max"
+        return 0
+
+
+def session_options():
+    import onnxruntime as ort
+
+    opts = ort.SessionOptions()
+    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    opts.intra_op_num_threads = cpu_limit()  # 0 keeps the ONNX Runtime default
+    return opts
+
+
 class OnnxYoloDetector:
     """Drop-in CPU ONNX Runtime replacement for Ultralytics YOLO .predict()."""
 
@@ -125,11 +152,9 @@ class OnnxYoloDetector:
 
         self.model_path = Path(onnx_path)
         self.imgsz = imgsz
-        sess_opts = ort.SessionOptions()
-        sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         self.session = ort.InferenceSession(
             str(self.model_path),
-            sess_options=sess_opts,
+            sess_options=session_options(),
             providers=["CPUExecutionProvider"],
         )
         self.input_name = self.session.get_inputs()[0].name
@@ -209,11 +234,9 @@ class OnnxSiglipClassifier:
         self.logit_scale = float(data["logit_scale"].ravel()[0])
         self.logit_bias = float(data["logit_bias"].ravel()[0])
 
-        sess_opts = ort.SessionOptions()
-        sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         self.session = ort.InferenceSession(
             str(self.vision_onnx_path),
-            sess_options=sess_opts,
+            sess_options=session_options(),
             providers=["CPUExecutionProvider"],
         )
         self.input_name = self.session.get_inputs()[0].name

@@ -44,7 +44,7 @@ Staging (`render.staging.yaml`) deploys automatically when CI passes on `main`. 
 3. In Render, choose **Rollback** to the previous deploy, for web and worker.
 4. Check `/health/ready` and run one assessment.
 
-The upgrade, downgrade and upgrade cycle is tested on SQLite (`tests/test_accounts.py`). **Rehearse a full rollback on staging before the pilot.**
+CI runs the upgrade, downgrade and upgrade cycle on PostgreSQL. It was also run once on a restored copy of a local Docker database (2026-12-25). Rolling back a Render deploy has not been tried. **Rehearse a full rollback on staging before the pilot.**
 
 ## Backup and restore
 
@@ -58,7 +58,8 @@ It overwrites staging, which then holds real borrower data: delete it afterwards
 
 | Date | Dump | Restore | By |
 |---|---|---|---|
-| not yet rehearsed | | | |
+| 2026-12-25, local Docker PostgreSQL 17, a few test rows | under 1s | 1s | local test |
+| on Render staging: not yet rehearsed | | | |
 
 Uploaded files are not backed up; they are deleted on a timer by design.
 

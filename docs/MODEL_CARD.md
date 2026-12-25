@@ -29,6 +29,7 @@ A credit officer sees every assumption and can correct it. In pilot mode (the de
 - **Detector accuracy is unmeasured.** Run `backend/scripts/evaluate_detector.py` on about 100 real shop photos.
 - **Declared figures are not verified.** Inventory, receivable and payable days are typed in by the applicant.
 - **Live capture is not proof.** A browser can be scripted.
+- **The gatekeeper can be fooled by pictures of shelves.** It rejects street and people photos, but in a test on 2026-12-25 it accepted three computer-drawn shelf images. It checks that a picture looks like a shop, not that a shop exists. A person must check the photos, and a visit or other evidence is needed before lending.
 - **Fairness is unmeasured** across cities, store sizes or owners.
 
 ## Before relying on it

@@ -36,6 +36,9 @@ services:
       # Render's proxy adds the client address to X-Forwarded-For.
       - key: TRUSTED_PROXY_HOPS
         value: "1"
+      # Measured best on 1 CPU: docs/LOAD_TEST.md.
+      - key: MAX_CONCURRENT_ASSESSMENTS
+        value: "1"
       - key: ASSESSMENT_QUEUE
         value: worker
       - key: SIGLIP_MODEL_URL
