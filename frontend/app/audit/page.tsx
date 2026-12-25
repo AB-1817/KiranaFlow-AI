@@ -17,6 +17,12 @@ import {
 } from '@/lib/api'
 import { OverrideRequestInfo } from '@/types'
 
+const CHECKLIST = [
+  ['sign_matches_applicant', 'The shop sign matches the applicant'],
+  ['stock_looks_real', 'The stock looks real'],
+  ['photos_show_one_shop', 'All photos show the same shop'],
+]
+
 const eventStyle = (event: string, status: string) => {
   if (status === 'flagged')                              return { icon: '⚠', color: 'text-red-400',     bg: 'bg-red-500/10 border-red-500/25' }
   if (event.includes('YOLO') || event.includes('Vision'))return { icon: '👁', color: 'text-purple-400',  bg: 'bg-purple-500/10 border-purple-500/25' }
@@ -40,6 +46,7 @@ export default function AuditPage() {
   const [overrideNotes, setOverrideNotes] = useState('')
   const [overrideMsg, setOverrideMsg] = useState<string | null>(null)
   const [pendingOverrides, setPendingOverrides] = useState<OverrideRequestInfo[]>([])
+  const [ticked, setTicked] = useState<Record<string, string[]>>({})
   const [mounted, setMounted] = useState(false)
   const [loadError, setLoadError] = useState<string | null>(null)
 
@@ -107,7 +114,7 @@ export default function AuditPage() {
     setOverrideMsg(null)
     if (!apiKey) return
     try {
-      await reviewV1OverrideRequest(apiKey, requestId, action, `${action} via audit console`)
+      await reviewV1OverrideRequest(apiKey, requestId, action, `${action} via audit console`, ticked[requestId])
       setOverrideMsg(`Checker ${action}d override request ${requestId}`)
       await refreshLogs(apiKey)
     } catch (err: any) {
@@ -212,6 +219,21 @@ export default function AuditPage() {
                             <span className="text-[10px] font-bold text-amber-300">{req.proposed_status}</span>
                           </div>
                           <p className="text-[11px] text-slate-400">{req.notes}</p>
+                          {req.proposed_status === 'AUTO_APPROVE' && CHECKLIST.map(([key, text]) => (
+                            <label key={key} className="flex items-center gap-2 text-[11px] text-slate-400">
+                              <input
+                                type="checkbox"
+                                checked={(ticked[req.request_id] || []).includes(key)}
+                                onChange={e => setTicked(t => ({
+                                  ...t,
+                                  [req.request_id]: e.target.checked
+                                    ? [...(t[req.request_id] || []), key]
+                                    : (t[req.request_id] || []).filter(k => k !== key),
+                                }))}
+                              />
+                              {text}
+                            </label>
+                          ))}
                           <div className="flex gap-1.5 pt-1">
                             <button
                               type="button"

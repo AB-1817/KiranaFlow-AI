@@ -137,7 +137,7 @@ def enterprise_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(
         pipeline,
         "audit_image_batch",
-        lambda paths, claimed_lat=None, claimed_lon=None, original_filenames=None: {
+        lambda paths, claimed_lat=None, claimed_lon=None, original_filenames=None, live_capture=False: {
             "overall_confidence": 0.95,
             "flags": [],
             "hard_fraud_veto": False,
@@ -424,9 +424,14 @@ def test_rbac_jwt_maker_checker_separation_and_persistent_rate_limit(enterprise_
         "/v1/assessments",
         headers={"Authorization": f"Bearer {tokens['analyst@bank.in']}"},
         files=files,
-        data={"lat": "18.5204", "lon": "73.8567"},
+        data={
+            "lat": "18.5204",
+            "lon": "73.8567",
+            "capture_token": client.post("/capture-token").json()["capture_token"],
+        },
     )
     assert asm_resp.status_code == 200
+    assert asm_resp.json()["site_visit"]["verified"] is True, asm_resp.json()["site_visit"]
     asm_id = asm_resp.json()["assessment_id"]
 
     # Viewer cannot propose override -> 403
@@ -458,7 +463,11 @@ def test_rbac_jwt_maker_checker_separation_and_persistent_rate_limit(enterprise_
     good_rev = client.post(
         f"/v1/override-requests/{req_id}/review",
         headers={"Authorization": f"Bearer {tokens['checker2@bank.in']}"},
-        json={"action": "approve", "review_notes": "Dual-verified physical shop ledger"},
+        json={
+            "action": "approve",
+            "review_notes": "Dual-verified physical shop ledger",
+            "checklist": ["sign_matches_applicant", "stock_looks_real", "photos_show_one_shop"],
+        },
     )
     assert good_rev.status_code == 200
     assert good_rev.json()["status"] == "approved"

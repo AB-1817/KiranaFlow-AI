@@ -32,6 +32,7 @@ jobs:
           - operations
           - borrower
           - field_study
+          - site_visit
           - security_controls
           - reliability
           - fairness

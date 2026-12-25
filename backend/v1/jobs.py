@@ -15,6 +15,7 @@ from fastapi import (
 )
 from sqlalchemy.orm import Session
 
+import site_visit
 import storage
 from assessment_service import (
     audit_db_fingerprints,
@@ -54,6 +55,11 @@ def _complete_assessment_row(
     endpoint: str,
 ) -> Dict[str, Any]:
     decision_status = str(pred_dict.get("decision_status", "MANUAL_REVIEW"))
+    if decision_status == "AUTO_APPROVE" and not site_visit.is_verified(assessment.site_visit_json):
+        decision_status = "MANUAL_REVIEW"
+        pred_dict = {**pred_dict, "decision_status": decision_status, "review_route": "Manual Review"}
+    if decision_status.startswith("REJECTED_"):
+        assessment.site_visit_json = site_visit.void(assessment.site_visit_json)
     assessment.status = "completed"
     assessment.decision_status = decision_status
     assessment.trust_score = float(pred_dict.get("trust_score", 0.0))
@@ -144,6 +150,7 @@ def _finish_without_result(
 ) -> None:
     """Record a rejected (422) or permanently failed queued assessment and notify the tenant."""
     rejected = status_code == 422
+    assessment.site_visit_json = site_visit.void(assessment.site_visit_json)
     reasons = list(detail.get("reason_codes", []))
     assessment.status = "completed" if rejected else "failed"
     assessment.decision_status = "REJECTED_INVALID_EVIDENCE" if rejected else "FAILED"
@@ -210,7 +217,9 @@ def _run_assessment_job(db: Session, job: AsyncJob) -> None:
     dup_capture: Dict[str, Any] = {}
 
     def _db_dup_check(paths: List[str]) -> Dict[str, Any]:
-        res = audit_db_fingerprints(db, paths, tenant_id=assessment.tenant_id, is_sandbox=assessment.is_sandbox)
+        res = audit_db_fingerprints(
+            db, paths, tenant_id=assessment.tenant_id, is_sandbox=assessment.is_sandbox, revisit=assessment
+        )
         dup_capture.update(res)
         return res
 

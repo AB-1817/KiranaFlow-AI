@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import uuid
-from typing import Optional
+from typing import List, Optional
 
 from fastapi import (
     Depends,
@@ -16,6 +16,7 @@ from fastapi import (
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
+import site_visit
 from assessment_service import (
     dispatch_webhooks,
     format_v1_assessment_payload,
@@ -70,6 +71,7 @@ class LoginRequest(BaseModel):
 class ReviewOverrideRequest(BaseModel):
     action: str = Field(..., pattern="^(approve|reject)$")
     review_notes: str = Field(..., min_length=3, max_length=1000)
+    checklist: List[str] = Field(default_factory=list, max_length=10)
 
 
 # ── Enterprise RBAC Auth & Users ─────────────────────────────────────────────
@@ -265,6 +267,25 @@ def get_auth_identity(
     }
 
 
+def _require_site_visit(assessment: Assessment, auth: AuthContext, ticked: List[str]) -> None:
+    visit = assessment.site_visit_json
+    if not site_visit.is_verified(visit):
+        raise HTTPException(
+            409,
+            {"error": "SITE_VISIT_REQUIRED", "message": "An officer must photograph the shop before approval."},
+        )
+    if visit.get("officer_id") == auth.actor_id:
+        raise HTTPException(
+            403,
+            {"error": "OFFICER_CANNOT_APPROVE", "message": "The officer who took the photos cannot approve them."},
+        )
+    missing = [item for item in site_visit.CHECKLIST if item not in ticked]
+    if missing:
+        raise HTTPException(
+            400, {"error": "CHECKLIST_INCOMPLETE", "message": "Confirm every item before approving.", "missing": missing}
+        )
+
+
 # ── Maker-Checker Dual Approval Governance ───────────────────────────────────
 @router.post("/assessments/{assessment_id}/override-requests", status_code=201)
 def propose_v1_override(
@@ -408,6 +429,9 @@ def review_v1_override_request(
     if assessment is None:
         raise HTTPException(404, {"error": "ASSESSMENT_NOT_FOUND", "assessment_id": req_row.assessment_id})
 
+    if body.action == "approve" and req_row.proposed_status == "AUTO_APPROVE":
+        _require_site_visit(assessment, auth, body.checklist)
+
     req_row.status = "approved" if body.action == "approve" else "rejected"
     req_row.reviewed_by_actor_id = auth.actor_id
     req_row.review_notes = body.review_notes.strip()
@@ -443,6 +467,8 @@ def review_v1_override_request(
             "proposed_status": req_row.proposed_status,
             "review_notes": req_row.review_notes,
             "maker_actor_id": req_row.requested_by_actor_id,
+            "checklist": sorted(set(body.checklist) & set(site_visit.CHECKLIST)),
+            "site_visit_officer_id": (assessment.site_visit_json or {}).get("officer_id"),
         },
     )
 

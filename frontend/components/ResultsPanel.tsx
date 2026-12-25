@@ -9,6 +9,7 @@ import {
 } from 'recharts'
 import InnovationsPanel from './InnovationsPanel'
 import ApplicantReasons from '@/components/ApplicantReasons'
+import Link from 'next/link'
 import LoanSizingPanel from './LoanSizingPanel'
 import { downloadReport } from '@/lib/api'
 
@@ -280,6 +281,12 @@ export default function ResultsPanel({ result, apiKey }: Props) {
 
       <ApplicantReasons reasons={result.borrower_explanation} />
 
+      {result.site_visit_required && (
+        <p className="card p-4 text-sm text-amber-400">
+          Site visit needed. This cannot be approved until an officer photographs the shop on the{' '}
+          <Link href="/visit" className="underline">Site Visit</Link> page.
+        </p>
+      )}
       <LoanSizingPanel key={result.session_id} result={result} apiKey={apiKey} />
 
       {/* ── Vision Intelligence ── */}

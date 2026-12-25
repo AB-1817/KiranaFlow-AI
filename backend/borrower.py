@@ -14,6 +14,8 @@ REASONS = {
     "EXTREME_ASPECT_RATIO_SCREENSHOT": f"A photo looked like a screenshot. {_PHOTOS}",
     "POSSIBLE_SCREENSHOT_OR_REENCODED": f"A photo may be a screenshot or a forwarded copy. {_PHOTOS}",
     "NON_STORE_IMAGE_DETECTED": f"A photo did not show a shop. {_PHOTOS}",
+    "NON_STORE_DRAWN_OR_RENDERED": f"A picture looked drawn or computer-made rather than photographed. {_PHOTOS}",
+    "NON_STORE_SCREEN_PHOTO": f"A photo appeared to be of a screen. {_PHOTOS}",
     "NON_STORE_SCREENSHOT": f"A photo looked like a screenshot. {_PHOTOS}",
     "NON_STORE_DOCUMENT_IMAGE": f"A photo showed a document instead of the shop. {_PHOTOS}",
     "NON_STORE_SELFIE_OR_PORTRAIT": f"A photo mainly showed a person. {_PHOTOS}",

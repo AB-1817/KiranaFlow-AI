@@ -133,6 +133,8 @@ export interface LoanSizing {
 export interface PredictionResponse {
   recommended_action?: string
   estimate_label?: string
+  site_visit?: { verified: boolean; problems: string[]; officer_name?: string; captured_at?: string } | null
+  site_visit_required?: boolean
   loan_sizing?: LoanSizing | null
   // Core financials
   monthly_revenue: number

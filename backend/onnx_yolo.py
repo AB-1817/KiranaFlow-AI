@@ -231,6 +231,8 @@ class OnnxSiglipClassifier:
         self.text_embeds = np.asarray(data["text_embeds"], dtype=np.float32)
         self.n_store = int(data["n_store"].ravel()[0])
         self.neg_codes = [str(x) for x in data["neg_codes"].tolist()]
+        self.artificial_embeds = np.asarray(data["artificial_embeds"], dtype=np.float32)
+        self.artificial_codes = [str(x) for x in data["artificial_codes"].tolist()]
         self.logit_scale = float(data["logit_scale"].ravel()[0])
         self.logit_bias = float(data["logit_bias"].ravel()[0])
 
@@ -264,7 +266,12 @@ class OnnxSiglipClassifier:
         neg_sig_arr = sig_probs[self.n_store :]
         best_neg_idx = int(np.argmax(neg_sm_arr))
 
+        artificial = (img_embeds @ self.artificial_embeds.T)[0] * self.logit_scale + self.logit_bias
+        art_idx = int(np.argmax(artificial))
+
         return {
+            "artificial_margin": round(float(artificial[art_idx] - np.max(logits[: self.n_store])), 4),
+            "artificial_code": self.artificial_codes[art_idx],
             "store_score": round(store_sig, 4),
             "store_softmax": round(store_sm, 4),
             "top_negative_score": round(float(neg_sig_arr[best_neg_idx]), 4),

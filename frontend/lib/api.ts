@@ -450,12 +450,13 @@ export async function reviewV1OverrideRequest(
   authToken: string,
   requestId: string,
   action: 'approve' | 'reject',
-  reviewNotes: string
+  reviewNotes: string,
+  checklist: string[] = []
 ): Promise<any> {
   const res = await fetch(`${API_BASE_URL}/v1/override-requests/${encodeURIComponent(requestId)}/review`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...buildCredentialHeaders(authToken) },
-    body: JSON.stringify({ action, review_notes: reviewNotes }),
+    body: JSON.stringify({ action, review_notes: reviewNotes, checklist }),
   })
   if (!res.ok) throw await parseErrorResponse(res)
   return res.json()

@@ -18,6 +18,8 @@ Built by Team Maharudra for TenzorX 2026, problem statement 4c (sponsor: Poonawa
    - loan = present value of the instalment (24% a year over 12 months by default), reduced for a slow cash cycle and low trust, capped at Rs 50,000 if the location is unverified
 5. **Review.** In pilot mode (default) nothing is auto-approved. An officer can correct assumptions; a decision override needs one operator to propose it and another to approve it.
 
+   **Approving a loan also needs a site visit.** A logged-in officer photographs the shop with the in-app camera on the Site Visit page (`/visit`), using the application's shop reference. An API key or an uploaded file does not count, the officer cannot approve their own visit, and the approver confirms a three-point checklist. Approve the visit's own assessment; the earlier upload stays unapproved.
+
 An XGBoost model (`kirana_model.pkl`) is recorded next to each result for comparison. It does not affect the loan.
 
 Expect figures well below a real shop's: each visible item counts as a flat Rs 120.

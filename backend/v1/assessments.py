@@ -24,6 +24,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
+import site_visit
 import storage
 from assessment_service import (
     audit_db_fingerprints,
@@ -212,6 +213,15 @@ async def create_v1_assessment(
         )
 
     capture_id = consume_capture_token(capture_token)
+    assessment.site_visit_json = site_visit.record(
+        auth,
+        capture_id=capture_id,
+        lat=lat,
+        lon=lon,
+        image_paths=file_bundle["image_paths"],
+        filenames=file_bundle["original_filenames"],
+    )
+    db.commit()
 
     if async_mode:
         queued_for_worker = os.getenv("ASSESSMENT_QUEUE", "inline").lower() == "worker"
@@ -274,7 +284,7 @@ async def create_v1_assessment(
 
         def _db_dup_check(paths: List[str]) -> Dict[str, Any]:
             res = audit_db_fingerprints(
-                db, paths, tenant_id=auth.tenant.id, is_sandbox=auth.is_sandbox
+                db, paths, tenant_id=auth.tenant.id, is_sandbox=auth.is_sandbox, revisit=assessment
             )
             dup_capture.update(res)
             return res
@@ -323,6 +333,7 @@ async def create_v1_assessment(
         if he.status_code == 422:
             assessment.status = "completed"
             assessment.decision_status = "REJECTED_INVALID_EVIDENCE"
+            assessment.site_visit_json = site_visit.void(assessment.site_visit_json)
             assessment.reason_codes_json = reasons
             assessment.error_detail = str(detail.get("message", he.detail))
             assessment.recommended_loan_amount = 0

@@ -19,6 +19,7 @@ from urllib.parse import urlparse
 from sqlalchemy.orm import Session
 
 import fraudengine
+import site_visit
 import storage
 from models_db import Assessment, AsyncJob, AuditLog, ImageFingerprint, Webhook
 from security import decrypt_webhook_secret, record_audit_log, sign_webhook_payload, utcnow
@@ -52,6 +53,7 @@ def audit_db_fingerprints(
     *,
     tenant_id: str,
     is_sandbox: bool,
+    revisit: Optional[Assessment] = None,
 ) -> Dict[str, Any]:
     """Check intra-batch & cross-application duplicate photos against SQLAlchemy image_fingerprints."""
     phashes: List[str] = []
@@ -94,6 +96,19 @@ def audit_db_fingerprints(
     existing_rows = q.all()
     sha_to_row = {r.sha256: r for r in existing_rows if r.sha256}
 
+    # An officer photographing a shop again sees the same shelves as the merchant's own
+    # upload. Only look-alikes are excused, for the same tenant and shop reference; an
+    # identical file is still a duplicate.
+    look_alike_rows = existing_rows
+    if revisit is not None and revisit.external_ref_id and site_visit.is_verified(revisit.site_visit_json):
+        same_shop = {
+            row_id
+            for (row_id,) in db.query(Assessment.id).filter(
+                Assessment.tenant_id == tenant_id, Assessment.external_ref_id == revisit.external_ref_id
+            )
+        }
+        look_alike_rows = [r for r in existing_rows if r.assessment_id not in same_shop]
+
     historical_dup = False
     cross_broker_dup = False
     matched_hashes: List[str] = []
@@ -108,7 +123,7 @@ def audit_db_fingerprints(
 
     if not historical_dup:
         for fp in phashes:
-            for row in existing_rows:
+            for row in look_alike_rows:
                 try:
                     if fraudengine._hash_similarity(fp, row.phash) >= 0.90:
                         historical_dup = True
@@ -702,6 +717,8 @@ def format_v1_assessment_payload(assessment: Assessment) -> Dict[str, Any]:
         "bank_analysis": payload.get("bank_analysis"),
         "payment_reconciliation": payload.get("payment_reconciliation"),
         "video_analysis": payload.get("video_analysis"),
+        "site_visit": assessment.site_visit_json,
+        "site_visit_required": not site_visit.is_verified(assessment.site_visit_json),
         "consent_id": getattr(assessment, "consent_id", None),
         "consent_granted": bool(getattr(assessment, "consent_granted", True)),
         "media_erased_at": (

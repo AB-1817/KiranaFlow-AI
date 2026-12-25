@@ -56,6 +56,17 @@ NEGATIVE_PROMPTS: List[Tuple[str, str]] = [
     ("blank wall or solid dark screen", "NON_STORE_EMPTY_OR_SURFACE"),
 ]
 
+# Pictures that are not a camera looking at a real place. Kept apart from the lists above
+# so they do not change the other scores. Compared only with the best store prompt.
+ARTIFICIAL_PROMPTS: List[Tuple[str, str]] = [
+    ("a flat digital drawing made of coloured rectangles", "NON_STORE_DRAWN_OR_RENDERED"),
+    ("a cartoon or illustration of shop shelves", "NON_STORE_DRAWN_OR_RENDERED"),
+    ("a computer generated 3d render of a store", "NON_STORE_DRAWN_OR_RENDERED"),
+    ("a photograph of a computer monitor or phone screen", "NON_STORE_SCREEN_PHOTO"),
+]
+# In logits. On 2026-12-25 real shop photos scored -2.1 or lower and drawings +5 or higher.
+ARTIFICIAL_MARGIN = 2.0
+
 # COCO class indices for negative domain filtering
 _COCO_ANIMAL_IDS = {14: "bird", 15: "cat", 16: "dog", 17: "horse", 18: "sheep", 19: "cow", 20: "elephant", 21: "bear"}
 _COCO_VEHICLE_IDS = {1: "bicycle", 2: "car", 3: "motorcycle", 5: "bus", 7: "truck"}
@@ -164,8 +175,13 @@ def _load_siglip_unlocked() -> Optional[Any]:
             txt_raw = model.get_text_features(**text_inputs)
             text_embeds = _extract_tensor(txt_raw)
             text_embeds = text_embeds / text_embeds.norm(p=2, dim=-1, keepdim=True)
+            art_inputs = processor(
+                text=[p for p, _ in ARTIFICIAL_PROMPTS], padding="max_length", truncation=True, return_tensors="pt"
+            )
+            art_embeds = _extract_tensor(model.get_text_features(**art_inputs))
+            art_embeds = art_embeds / art_embeds.norm(p=2, dim=-1, keepdim=True)
 
-        _siglip_bundle = ("torch", processor, model, text_embeds)
+        _siglip_bundle = ("torch", processor, model, text_embeds, art_embeds)
         logger.info("Stage-1 Gatekeeper loaded PyTorch SigLIP and prompt embeddings")
         return _siglip_bundle
     except Exception as e:
@@ -322,7 +338,7 @@ def _score_siglip(image_path: str) -> Optional[Dict[str, Any]]:
             logger.warning(f"SigLIP ONNX scoring failed on {Path(image_path).name}: {e}")
             return None
 
-    _, processor, model, text_embeds = bundle
+    _, processor, model, text_embeds, art_embeds = bundle
     try:
         import torch
         with Image.open(image_path) as raw:
@@ -338,6 +354,9 @@ def _score_siglip(image_path: str) -> Optional[Dict[str, Any]]:
             )[0]
             sig_probs = torch.sigmoid(logits).cpu().tolist()
             sm_probs = torch.softmax(logits, dim=-1).cpu().tolist()
+            art_logits = (torch.matmul(img_embeds, art_embeds.t()) * model.logit_scale.exp() + model.logit_bias)[0]
+            art_idx = int(torch.argmax(art_logits))
+            art_margin = float(art_logits[art_idx] - logits[: len(STORE_PROMPTS)].max())
 
         n_store = len(STORE_PROMPTS)
         store_sig = float(max(sig_probs[:n_store]))
@@ -356,6 +375,8 @@ def _score_siglip(image_path: str) -> Optional[Dict[str, Any]]:
             "top_negative_score": round(neg_sig, 4),
             "negative_softmax": round(neg_sm, 4),
             "top_negative_code": neg_code,
+            "artificial_margin": round(art_margin, 4),
+            "artificial_code": ARTIFICIAL_PROMPTS[art_idx][1],
         }
     except Exception as e:
         logger.warning(f"SigLIP scoring failed on {Path(image_path).name}: {e}")
@@ -425,6 +446,11 @@ def evaluate_single_image(
             reasons.append(n_code)
             reasons.append("NON_STORE_IMAGE_DETECTED")
             hard_non_store_veto = True
+
+    if semantic is not None and float(semantic.get("artificial_margin", float("-inf"))) >= ARTIFICIAL_MARGIN:
+        reasons.append(str(semantic.get("artificial_code", "NON_STORE_DRAWN_OR_RENDERED")))
+        reasons.append("NON_STORE_IMAGE_DETECTED")
+        hard_non_store_veto = True
 
     if coco_dets:
         retail_cnt = int(retail_detections or 0)

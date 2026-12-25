@@ -63,6 +63,13 @@ It overwrites staging, which then holds real borrower data: delete it afterwards
 
 Uploaded files are not backed up; they are deleted on a timer by design.
 
+## Site visits
+
+- Each officer needs their own login, with a second factor. A shared login makes the record of who visited worthless.
+- Officers use the Site Visit page with the same shop reference as the application.
+- A visit with rejected photos does not count. Visit again.
+- Each month, send a second person to a random sample of approved shops.
+
 ## Accounts and secrets
 
 | Task | How |

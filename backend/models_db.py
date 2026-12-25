@@ -92,6 +92,7 @@ class Assessment(Base):
     media_erased_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    site_visit_json: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSON, nullable=True)
 
     tenant: Mapped["Tenant"] = relationship(back_populates="assessments")
 
