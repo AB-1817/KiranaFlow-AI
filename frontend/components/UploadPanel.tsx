@@ -22,6 +22,8 @@ interface Props {
   setReceivableDays: (n: number) => void
   payableDays: number
   setPayableDays: (n: number) => void
+  storeCategory: string
+  setStoreCategory: (c: string) => void
   showFraudSummary?: boolean
   duplicateDetected?: boolean
   hasMetadataWarning?: boolean
@@ -42,6 +44,7 @@ export default function UploadPanel({
   inventoryDays, setInventoryDays,
   receivableDays, setReceivableDays,
   payableDays, setPayableDays,
+  storeCategory, setStoreCategory,
   showFraudSummary = false,
   duplicateDetected = false,
   hasMetadataWarning = false,
@@ -470,6 +473,12 @@ export default function UploadPanel({
       {/* Working capital inputs */}
       <div className="border-t border-[var(--hairline)] pt-4">
         <h4 className="text-lg font-bold text-[var(--ink)] mb-3">Working Capital (CCC)</h4>
+        <label className="block text-xs font-bold text-[var(--muted)] mb-3">
+          Store category (sets the margin)
+          <select value={storeCategory} onChange={e => setStoreCategory(e.target.value)} className="input text-sm py-2 mt-1 w-full">
+            {['Staples-heavy', 'Balanced', 'FMCG-dominant', 'Specialist'].map(c => <option key={c}>{c}</option>)}
+          </select>
+        </label>
         {[
           { label: 'Inventory Days', value: inventoryDays, setValue: setInventoryDays },
           { label: 'Receivable Days', value: receivableDays, setValue: setReceivableDays },

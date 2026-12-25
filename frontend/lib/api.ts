@@ -7,6 +7,7 @@ import {
   B2BAuditLogEntry,
   GatekeeperRejectionDetail,
   HealthStatus,
+  LoanSizing,
   OperatorUserInfo,
   OverrideRequestInfo,
   PredictionResponse,
@@ -83,6 +84,7 @@ export async function submitPrediction(
     consentGranted?: boolean
     consentId?: string
     captureToken?: string
+    storeCategory?: string
   }
 ): Promise<PredictionResponse> {
   const formData = new FormData()
@@ -102,6 +104,7 @@ export async function submitPrediction(
   if (options?.consentGranted !== undefined) formData.append('consent_granted', String(options.consentGranted))
   if (options?.consentId) formData.append('consent_id', options.consentId)
   if (options?.captureToken) formData.append('capture_token', options.captureToken)
+  if (options?.storeCategory) formData.append('store_category', options.storeCategory)
 
   const useB2B = Boolean(options?.apiKey && options.apiKey.trim())
   const url = useB2B ? `${API_BASE_URL}/v1/assessments` : `${API_BASE_URL}/predict`
@@ -332,6 +335,20 @@ export async function deleteWebhook(apiKey: string, webhookId: string): Promise<
     headers: buildCredentialHeaders(apiKey),
   })
   if (!res.ok) throw await parseErrorResponse(res)
+}
+
+export async function correctSizing(
+  authToken: string,
+  assessmentId: string,
+  corrections: { stock_value?: number; turnover_days?: number; bank_monthly_inflow?: number; notes: string }
+): Promise<LoanSizing> {
+  const res = await fetch(`${API_BASE_URL}/v1/assessments/${encodeURIComponent(assessmentId)}/sizing`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...buildCredentialHeaders(authToken) },
+    body: JSON.stringify(corrections),
+  })
+  if (!res.ok) throw await parseErrorResponse(res)
+  return res.json()
 }
 
 export async function loginOperator(

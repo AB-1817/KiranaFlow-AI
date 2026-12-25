@@ -35,6 +35,15 @@ from demo import demo_rate_limit, load_demo_result, purge_expired_demo_results, 
 from observability import RequestIdMiddleware, configure_error_alerts, configure_logging
 from privacy import blur_faces_in_pil_image, face_blur_available
 import storage
+from sizing import (
+    ESTIMATE_LABEL,
+    STORE_CATEGORIES,
+    bank_contradicts_stock,
+    pilot_mode,
+    size_loan,
+    stock_based_revenue,
+    usable_bank_inflow,
+)
 from routers_v1 import router as v1_router
 from uploads import RequestSizeLimitMiddleware, save_upload
 
@@ -304,6 +313,12 @@ class PredictionResponse(BaseModel):
     bank_analysis: Optional[Dict[str, Any]] = None
     payment_reconciliation: Optional[Dict[str, Any]] = None
     data_provenance: Dict[str, Any] = Field(default_factory=dict)
+
+    # Credit sizing
+    recommended_action: str = "MANUAL_REVIEW"
+    estimate_label: str = ESTIMATE_LABEL
+    loan_sizing: Optional[Dict[str, Any]] = None
+    model_estimate: Optional[Dict[str, Any]] = None
 
 
 # ── Endpoints ─────────────────────────────────────────────────────────────────
@@ -594,6 +609,7 @@ def _derive_financials(
     inventory_days: Optional[float] = None,
     receivable_days: Optional[float] = None,
     payable_days: Optional[float] = None,
+    store_category: str = "Balanced",
 ) -> Dict[str, Any]:
     """Derive revenue, cash flow, loan band, and confidence with hard veto gates."""
     geo_multiplier = float(geo_data.get("location_multiplier", geo_data.get("geo_multiplier", 1.0)))
@@ -607,7 +623,7 @@ def _derive_financials(
             try:
                 result = assemble_underwriting_output(
                     model=pkl_model,
-                    category_mix="Balanced",
+                    category_mix=store_category,
                     vision_features=vision,
                     geo_features=geo_data,
                     trust_score=trust_score,
@@ -629,7 +645,7 @@ def _derive_financials(
             result = assemble_from_heuristics(
                 vision,
                 geo_data,
-                category_mix="Balanced",
+                category_mix=store_category,
                 ccc_value=ccc_val,
                 trust_score=trust_score,
                 store_verified=store_verified,
@@ -692,6 +708,7 @@ def _derive_financials(
         "decision_status": decision_status,
         "reason_codes": reason_codes,
         "shap_details": result.get("shap_details", {"attribution_mode": "heuristic_proxy", "contributions": []}),
+        "model_features": result.get("feature_vector") or {},
     }
 
 
@@ -849,6 +866,7 @@ def execute_underwriting_session(
     consent_granted: bool = True,
     consent_id: Optional[str] = None,
     live_capture: bool = False,
+    store_category: str = "Balanced",
 ) -> Tuple[PredictionResponse, Dict[str, Any]]:
     """Shared fail-closed underwriting pipeline used by both /predict and /v1/assessments."""
     # ── Step 1: Pixel & File Integrity Pre-Check ──────────────────────────
@@ -1111,6 +1129,7 @@ def execute_underwriting_session(
         inventory_days=inventory_days,
         receivable_days=receivable_days,
         payable_days=payable_days,
+        store_category=store_category,
     )
 
     # Absent documents lower confidence, never trust.
@@ -1126,11 +1145,20 @@ def execute_underwriting_session(
     if "location" in missing_evidence:
         financials["confidence_score"] = round(min(float(financials["confidence_score"]), 0.70), 3)
 
+    rejected = str(financials["decision_status"]).startswith("REJECTED_")
+    model_estimate = None
+    if not rejected:
+        # Recorded for later comparison with real outcomes; it decides nothing.
+        model_estimate = {
+            "monthly_revenue": financials["monthly_revenue"],
+            "features": financials.get("model_features", {}),
+            "used_for_loan": False,
+        }
+
     bank_inflow = float(bank_data.get("estimated_monthly_inflow") or 0.0)
-    est_rev_val = float(financials.get("monthly_revenue") or 0.0)
-    if bank_data.get("parsed") and bank_inflow > 0.0 and est_rev_val > 0.0:
-        rev_ratio = max(est_rev_val / bank_inflow, bank_inflow / est_rev_val)
-        if rev_ratio > 3.0:
+    stock_value = float(vision.get("inventory_value_proxy", 0.0))
+    if not rejected and bank_data.get("parsed") and bank_inflow > 0.0:
+        if bank_contradicts_stock(bank_inflow, stock_based_revenue(stock_value, inventory_days)):
             if "No fraud indicators detected" in fraud_flags:
                 fraud_flags = []
             if "BANK_VS_VISION_REVENUE_DIVERGENCE" not in fraud_flags:
@@ -1139,6 +1167,25 @@ def execute_underwriting_session(
                 reason_codes.append("BANK_VS_VISION_REVENUE_DIVERGENCE")
             trust_score = round(min(trust_score, 0.55), 3)
             financials["confidence_score"] = round(min(float(financials["confidence_score"]), 0.55), 3)
+
+    # Sized last, so every trust penalty (including a bank mismatch) reaches the amount.
+    loan_sizing = None
+    if not rejected:
+        loan_sizing = size_loan(
+            stock_value=stock_value,
+            turnover_days=inventory_days,
+            bank_monthly_inflow=usable_bank_inflow(bank_data),
+            store_category=store_category,
+            ccc_days=float(ccc_value),
+            population_density=float(geo_data.get("population_density", 1000.0) or 1000.0),
+            trust_score=trust_score,
+            location_verified=lat is not None and lon is not None and geo_data.get("geo_source") != "fallback",
+            shelf_density=float(vision.get("shelf_density_index", 0.0)),
+        )
+        financials["monthly_revenue"] = loan_sizing["monthly_revenue"]
+        financials["net_cash_flow"] = loan_sizing["net_monthly_income"]
+        financials["recommended_loan_amount"] = loan_sizing["recommended_loan_amount"]
+        financials["safe_loan_band"] = _loan_band_label(loan_sizing["recommended_loan_amount"])
 
     confidence = float(financials["confidence_score"])
     decision_status = str(financials["decision_status"])
@@ -1194,12 +1241,19 @@ def execute_underwriting_session(
         fraud_status = "No Critical Flags"
         decision_status = "MANUAL_REVIEW"
 
+    recommended_action = decision_status
+    if pilot_mode() and decision_status == "AUTO_APPROVE":
+        decision_status = "MANUAL_REVIEW"
+        review_route = "Manual Review"
+
     if decision_status.startswith("REJECTED_"):
         daily_sales_range = [0, 0]
         monthly_revenue_range = [0, 0]
         monthly_income_range = [0, 0]
     else:
-        margin = 1.0 - confidence
+        # Weaker evidence gives a wider range.
+        margin = max(0.25, 1.0 - confidence) + (0.0 if bank_data.get("parsed") else 0.15)
+        margin = min(margin, 0.90)
         rev = financials["monthly_revenue"]
         rev_min = int(rev * (1 - margin) / 1000) * 1000
         rev_max = int(rev * (1 + margin) / 1000) * 1000
@@ -1292,6 +1346,9 @@ def execute_underwriting_session(
         bank_analysis=bank_data if bank_path else None,
         payment_reconciliation=payment_recon if (bill_path or receipt_path) else None,
         data_provenance=data_provenance,
+        recommended_action=recommended_action,
+        loan_sizing=loan_sizing,
+        model_estimate=model_estimate,
     )
     return resp, dup_audit
 
@@ -1311,12 +1368,15 @@ async def predict(
     consent_granted: bool = Form(True, description="DPDP merchant consent confirmation"),
     consent_id: Optional[str] = Form(None, description="Client DPDP consent receipt ID"),
     capture_token: Optional[str] = Form(None, description="Token from /capture-token for in-app camera photos"),
+    store_category: str = Form("Balanced", description="Store category; sets the margin assumption"),
 ):
     """Main underwriting endpoint with Stage-1 gatekeeper and hard fraud vetos."""
     if len(store_photos) < 3:
         raise HTTPException(status_code=400, detail=f"Minimum 3 store photos required. Got {len(store_photos)}.")
     if len(store_photos) > 5:
         raise HTTPException(status_code=400, detail=f"Maximum 5 store photos allowed. Got {len(store_photos)}.")
+    if store_category not in STORE_CATEGORIES:
+        raise HTTPException(400, f"store_category must be one of: {', '.join(STORE_CATEGORIES)}.")
 
     def _is_pdf(upload: UploadFile) -> bool:
         ct = (upload.content_type or "").lower()
@@ -1424,6 +1484,7 @@ async def predict(
                 consent_granted=consent_granted,
                 consent_id=consent_id,
                 live_capture=capture_id is not None,
+                store_category=store_category,
             )
             assessed = True
             save_demo_result(session_id, resp.model_dump(mode="json"))

@@ -123,7 +123,9 @@ def export_outcomes_training_dataframe(min_rows: int = 20) -> pd.DataFrame:
             payload = dict(asm.payload_json or {})
             vf = payload.get("vision_features") or {}
             gf = payload.get("geo_features") or {}
-            feats = _build_feature_row(None, vf, gf)
+            # Use the inputs saved at assessment time; older rows are rebuilt (several features are lost).
+            saved = (payload.get("model_estimate") or {}).get("features")
+            feats = dict(saved) if saved else _build_feature_row(None, vf, gf)
             feats["observed_monthly_revenue"] = float(outcome.observed_monthly_revenue)
             feats["repayment_ratio"] = float(
                 OUTCOME_STATUS_SCORES.get(outcome.outcome_status, outcome.repayment_ratio)

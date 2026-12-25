@@ -527,7 +527,9 @@ def test_predict_wires_real_shap_pune_geo_bank_and_payment_mismatch(
     assert body["bank_analysis"]["transaction_count"] >= 10
     assert body["payment_reconciliation"]["status"] == "mismatch"
     assert "PAYMENT_BILL_DATE_MISMATCH" in body["reason_codes"]
-    assert "BANK_VS_VISION_REVENUE_DIVERGENCE" in body["reason_codes"]
+    # The lower bank figure sizes the loan; a 2.5x gap to the stock estimate is not flagged.
+    assert body["loan_sizing"]["revenue_basis"] == "bank_inflow"
+    assert "BANK_VS_VISION_REVENUE_DIVERGENCE" not in body["reason_codes"]
     assert body["trust_score"] <= 0.45
     assert body["decision_status"] == "MANUAL_REVIEW"
 

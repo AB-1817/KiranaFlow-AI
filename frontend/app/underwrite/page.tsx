@@ -124,6 +124,7 @@ export default function Home() {
   const [inventoryDays, setInventoryDays] = useState(15)
   const [receivableDays, setReceivableDays] = useState(3)
   const [payableDays, setPayableDays] = useState(10)
+  const [storeCategory, setStoreCategory] = useState('Balanced')
   const [lat, setLat] = useState('')
   const [lon, setLon] = useState('')
   const [consentGranted, setConsentGranted] = useState(true)
@@ -171,6 +172,7 @@ export default function Home() {
           paymentReceipt: paymentReceipt?.file || null,
           apiKey: authToken || null,
           consentGranted,
+          storeCategory,
           consentId: `dpdp_web_${Date.now()}`,
           // The token counts only when every store photo came from the in-app camera.
           captureToken: storePhotos.every(p => p.captureToken)
@@ -222,6 +224,7 @@ export default function Home() {
             inventoryDays={inventoryDays} setInventoryDays={setInventoryDays}
             receivableDays={receivableDays} setReceivableDays={setReceivableDays}
             payableDays={payableDays} setPayableDays={setPayableDays}
+            storeCategory={storeCategory} setStoreCategory={setStoreCategory}
             showFraudSummary={!!result}
             duplicateDetected={Boolean(result?.duplicate_detected || result?.fraud_flags?.some(flag => flag.toLowerCase().includes('duplicate')))}
             hasMetadataWarning={result?.fraud_flags?.some(flag => flag.toLowerCase().includes('metadata_stripped_suspicious')) ?? false}

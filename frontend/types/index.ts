@@ -111,7 +111,30 @@ export interface DataProvenance {
   consent_id?: string | null
 }
 
+export interface LoanSizing {
+  label: string
+  monthly_revenue: number
+  net_monthly_income: number
+  monthly_instalment: number
+  recommended_loan_amount: number
+  revenue_basis: string
+  assumptions: {
+    stock_value: number
+    turnover_days: number
+    bank_monthly_inflow: number | null
+    store_category: string
+    margin: number
+    annual_interest_rate: number
+    tenure_months: number
+    trust_score: number
+    location_cap_applied: boolean
+  }
+}
+
 export interface PredictionResponse {
+  recommended_action?: string
+  estimate_label?: string
+  loan_sizing?: LoanSizing | null
   // Core financials
   monthly_revenue: number
   net_cash_flow: number

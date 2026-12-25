@@ -165,3 +165,32 @@ def test_calibration_never_uses_other_tenants_outcomes(client: TestClient):
     finally:
         db.close()
     assert metrics["sample_count"] == 0 and metrics["npa_rate"] is None
+
+
+def test_pilot_mode_never_auto_approves(client: TestClient, monkeypatch: pytest.MonkeyPatch):
+    import gatekeeper
+    import numpy as np
+
+    monkeypatch.delenv("PILOT_MODE", raising=False)
+    vision = {
+        "total_product_detections": 90, "shelf_density_index": 0.5, "inventory_value_proxy": 90_000,
+        "sku_diversity_proxy": 45, "refill_signal_proxy": "normal", "images_analyzed": 3, "per_image": [],
+        "total_products_detected": 90, "total_bbox_area": 1000, "total_image_area": 921600,
+        "overall_shelf_density_index": 0.5, "avg_detections_per_image": 30.0, "image_count": 3,
+    }
+    monkeypatch.setattr(api, "extract_vision_features", lambda paths: dict(vision))
+    monkeypatch.setattr(api, "audit_image_batch", lambda *a, **k: {"flags": [], "overall_confidence": 1.0})
+    monkeypatch.setattr(api, "precheck_batch_integrity", lambda paths: {"passed": True})
+    monkeypatch.setattr(api, "validate_store_batch", lambda *a, **k: {"passed": True})
+    photos = []
+    for i in range(3):
+        buf = io.BytesIO()
+        Image.fromarray(np.random.default_rng(i).integers(0, 255, (480, 640, 3), dtype=np.uint8)).save(buf, "JPEG")
+        photos.append(("store_photos", (f"s{i}.jpg", buf.getvalue(), "image/jpeg")))
+    body = client.post("/predict", files=photos, data={"lat": "18.5204", "lon": "73.8567"}).json()
+    assert body["decision_status"] != "AUTO_APPROVE" and body["review_route"] != "Auto Approved"
+    assert body["recommended_action"] in ("AUTO_APPROVE", "MANUAL_REVIEW")
+    assert body["estimate_label"] == "Unvalidated estimate"
+    assert body["loan_sizing"]["assumptions"]["stock_value"] == 90_000
+    assert body["model_estimate"]["used_for_loan"] is False
+    assert len(body["model_estimate"]["features"]) == 14

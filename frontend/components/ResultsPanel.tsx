@@ -8,6 +8,7 @@ import {
   PolarAngleAxis, PolarRadiusAxis,
 } from 'recharts'
 import InnovationsPanel from './InnovationsPanel'
+import LoanSizingPanel from './LoanSizingPanel'
 import { downloadReport } from '@/lib/api'
 
 interface Props {
@@ -276,6 +277,8 @@ export default function ResultsPanel({ result, apiKey }: Props) {
         </div>
       </div>
 
+      <LoanSizingPanel key={result.session_id} result={result} apiKey={apiKey} />
+
       {/* ── Vision Intelligence ── */}
       <div className="card p-5">
         <div className="flex items-center justify-between mb-4">
@@ -433,7 +436,10 @@ export default function ResultsPanel({ result, apiKey }: Props) {
         </div>
       )}
 
-      {/* ── SHAP Explainability ── */}
+      {/* ── SHAP Explainability: comparison model only, not used for the loan ── */}
+      <p className="text-xs text-slate-500">
+        The chart below explains a comparison model. It does not set the loan amount.
+      </p>
       <div className="card p-5">
         <div className="flex items-center justify-between mb-4">
           <p className="label">Model Explainability — Feature Contributions</p>

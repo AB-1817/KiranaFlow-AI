@@ -261,6 +261,23 @@ def generate_sanction_report(
     # ── Section 4: Final Decision Summary ─────────────────────────────────────
     elements.append(Paragraph("Section 4: Underwriting Recommendation", h2_style))
     elements.append(HRFlowable(width="100%", color=saffron, thickness=1, spaceAfter=8))
+    elements.append(Paragraph("<b>Unvalidated estimate.</b> Not yet checked against real store outcomes.", normal_style))
+
+    sizing = data.get("loan_sizing") or {}
+    assumptions = sizing.get("assumptions") or {}
+    if assumptions:
+        bank = assumptions.get("bank_monthly_inflow")
+        rows = [
+            ["Visible stock value", f"Rs {assumptions.get('stock_value', 0):,}"],
+            ["Stock turnover", f"{assumptions.get('turnover_days', 0):.0f} days"],
+            ["Bank monthly inflow", f"Rs {bank:,}" if bank else "Not available"],
+            ["Revenue used (lowest credible)", f"Rs {sizing.get('monthly_revenue', 0):,} from {str(sizing.get('revenue_basis', '')).replace('_', ' ')}"],
+            ["Margin", f"{assumptions.get('margin', 0):.1%} ({assumptions.get('store_category', '')})"],
+            ["Instalment", f"Rs {sizing.get('monthly_instalment', 0):,} a month"],
+            ["Rate and tenure", f"{assumptions.get('annual_interest_rate', 0):.0%} a year, {assumptions.get('tenure_months', 0)} months"],
+        ]
+        elements.append(Table(rows, colWidths=[2.6 * inch, 3.9 * inch]))
+        elements.append(Spacer(1, 8))
 
     if decision_status == "REJECTED_INVALID_EVIDENCE":
         exec_summary = (

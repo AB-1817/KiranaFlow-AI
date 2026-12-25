@@ -65,6 +65,7 @@ from models_db import (
 from pdf_generator import generate_sanction_report
 import storage
 from uploads import save_upload
+from sizing import STORE_CATEGORIES, size_loan
 from security import (
     rate_limiter,
     DEFAULT_BROKER_SCOPES,
@@ -725,6 +726,7 @@ async def create_v1_assessment(
     consent_granted: bool = Form(True),
     consent_id: Optional[str] = Form(None),
     capture_token: Optional[str] = Form(None),
+    store_category: str = Form("Balanced"),
     auth: AuthContext = Depends(require_scopes("assessments:write", enforce_quota=True)),
     db: Session = Depends(get_db),
 ):
@@ -761,6 +763,8 @@ async def create_v1_assessment(
             )
 
     _validate_upload_files(store_photos, bank_statement, supplier_bill, payment_receipt, shop_video)
+    if store_category not in STORE_CATEGORIES:
+        raise HTTPException(400, f"store_category must be one of: {', '.join(STORE_CATEGORIES)}.")
 
     assessment_id = f"kf_asm_{uuid.uuid4().hex[:16]}"
     request_id = f"req_{uuid.uuid4().hex[:12]}"
@@ -833,6 +837,7 @@ async def create_v1_assessment(
                     consent_granted=bool(consent_granted),
                     consent_id=effective_consent_id,
                     live_capture=capture_id is not None,
+                    store_category=store_category,
                 ),
             },
         )
@@ -897,6 +902,7 @@ async def create_v1_assessment(
             consent_granted=bool(consent_granted),
             consent_id=effective_consent_id,
             live_capture=capture_id is not None,
+            store_category=store_category,
         )
         latency_ms = (time.perf_counter() - t0) * 1000.0
         formatted = _complete_assessment_row(
@@ -1053,6 +1059,79 @@ def get_v1_assessment_pdf(
             **_rate_headers(auth),
         },
     )
+
+
+class SizingCorrectionRequest(BaseModel):
+    stock_value: Optional[float] = Field(default=None, ge=0, le=100_000_000)
+    turnover_days: Optional[float] = Field(default=None, gt=0, le=365)
+    bank_monthly_inflow: Optional[float] = Field(default=None, ge=0, le=100_000_000)
+    store_category: Optional[str] = None
+    notes: str = Field(..., min_length=3, max_length=1000)
+
+
+@router.post("/assessments/{assessment_id}/sizing")
+def correct_loan_sizing(
+    assessment_id: str,
+    body: SizingCorrectionRequest,
+    response: Response,
+    auth: AuthContext = Depends(require_scopes("overrides:propose")),
+    db: Session = Depends(get_db),
+):
+    """Recalculate with a credit officer's corrected assumptions. Advisory: it approves nothing."""
+    row = (
+        db.query(Assessment)
+        .filter(Assessment.id == assessment_id, Assessment.tenant_id == auth.tenant.id)
+        .first()
+    )
+    if row is None:
+        raise HTTPException(404, {"error": "ASSESSMENT_NOT_FOUND", "assessment_id": assessment_id})
+    payload = dict(row.payload_json or {})
+    original = (payload.get("loan_sizing") or {}).get("assumptions")
+    if not original:
+        raise HTTPException(409, {"error": "NO_SIZING", "message": "This assessment has no loan calculation."})
+    if body.store_category is not None and body.store_category not in STORE_CATEGORIES:
+        raise HTTPException(400, {"error": "INVALID_CATEGORY", "allowed": list(STORE_CATEGORIES)})
+
+    corrections = body.model_dump(exclude={"notes"}, exclude_none=True)
+    inputs = {**original, **corrections}
+    sizing = size_loan(
+        stock_value=inputs["stock_value"],
+        turnover_days=inputs["turnover_days"],
+        bank_monthly_inflow=inputs.get("bank_monthly_inflow"),
+        store_category=inputs["store_category"],
+        ccc_days=inputs["cash_cycle_days"],
+        population_density=inputs["population_density"],
+        trust_score=inputs["trust_score"],
+        location_verified=inputs["location_verified"],
+        shelf_density=inputs["shelf_density"],
+    )
+    payload["officer_sizing"] = {
+        **sizing,
+        "corrections": corrections,
+        "notes": body.notes.strip(),
+        "corrected_by": auth.actor_id,
+        "corrected_at": utcnow().isoformat(),
+    }
+    row.payload_json = payload
+    db.add(row)
+    db.commit()
+    record_audit_log(
+        db,
+        tenant_id=auth.tenant.id,
+        actor_type=auth.actor_type,
+        actor_id=auth.actor_id,
+        action="assessment.sizing_corrected",
+        resource_type="assessment",
+        resource_id=row.id,
+        details={
+            "corrections": corrections,
+            "amount_before": row.recommended_loan_amount,
+            "amount_after": sizing["recommended_loan_amount"],
+            "notes": body.notes.strip(),
+        },
+    )
+    _apply_headers(response, auth)
+    return payload["officer_sizing"]
 
 
 @router.delete("/assessments/{assessment_id}/media")
