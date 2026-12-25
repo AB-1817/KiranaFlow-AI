@@ -24,12 +24,12 @@ def upgrade() -> None:
         batch.add_column(sa.Column("password_changed_at", sa.DateTime(timezone=True), nullable=True))
         batch.add_column(sa.Column("reset_token_hash", sa.String(length=64), nullable=True))
         batch.add_column(sa.Column("reset_expires_at", sa.DateTime(timezone=True), nullable=True))
-        batch.create_index("ix_operator_reset_token_hash", ["reset_token_hash"])
+        batch.create_index("ix_operator_users_reset_token_hash", ["reset_token_hash"])
 
 
 def downgrade() -> None:
     with op.batch_alter_table("operator_users") as batch:
-        batch.drop_index("ix_operator_reset_token_hash")
+        batch.drop_index("ix_operator_users_reset_token_hash")
         for name in (
             "reset_expires_at",
             "reset_token_hash",

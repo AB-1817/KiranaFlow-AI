@@ -12,7 +12,7 @@ const METHODS = [
   ['sales_ledger', 'Written daily sales book'],
   ['owner_declared', 'Owner’s own estimate (not counted)'],
 ]
-const CATEGORIES = ['Balanced', 'Staple-heavy', 'FMCG-heavy', 'Snacks/Beverages']
+const CATEGORIES = ['Balanced', 'Staples-heavy', 'FMCG-dominant', 'Specialist']
 
 export default function CollectPage() {
   const [token, setToken] = useState('')
