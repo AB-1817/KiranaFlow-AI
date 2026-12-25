@@ -30,7 +30,8 @@ A credit officer sees every assumption and can correct it. In pilot mode (the de
 - **Declared figures are not verified.** Inventory, receivable and payable days are typed in by the applicant.
 - **Live capture is not proof.** A browser can be scripted.
 - **The gatekeeper cannot tell whose shop it is.** A real photo of another shop passes. That is why approval needs a site visit by an officer, and why a lender should re-visit a random sample to check the officers.
-- **Drawn and screen pictures are only partly covered.** A rule added on 2026-12-25 rejected 13 of 13 drawings and illustrations and accepted 13 of 13 real shop photos from public image libraries, few of them Indian kirana stores. It has not been tested on photos of screens or on realistic AI-generated images.
+- **Drawn and screen pictures are only partly covered.** In tests on 2026-12-25: all 13 drawings and illustrations were refused, and all 15 real shop photos accepted (7 of them Indian, from public image libraries). Photos of a screen were simulated from real shop photos: 10 of 15 were refused when the monitor was visible, and **none of 15 when the screen filled the frame**. Real screen photos and AI-generated images have not been tested.
+- **The in-app camera can be faked.** A script that replaced the browser camera with saved pictures was accepted as an officer visit in testing. Only the officer's accountability and re-visits guard against this.
 - **Fairness is unmeasured** across cities, store sizes or owners.
 
 ## Before relying on it

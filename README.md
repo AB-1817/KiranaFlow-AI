@@ -4,12 +4,10 @@ Remote cash-flow underwriting support for kirana (neighbourhood grocery) stores.
 
 > **Status: pilot-stage, unvalidated.** Nothing here has been checked against verified sales or repayment data from real stores. Read the [model card](docs/MODEL_CARD.md) before relying on any figure.
 
-Built by Team Maharudra for TenzorX 2026, problem statement 4c (sponsor: Poonawalla Fincorp).
-
 ## How an assessment works
 
 1. **Evidence.** 3 to 5 store photos and a location; optionally a bank statement PDF, a supplier bill, a payment receipt and a short video.
-2. **Gatekeeper.** Rejects uploads that are not photos of a shop (selfies, documents, screenshots, empty frames).
+2. **Gatekeeper.** Rejects uploads that are not photos of a shop (selfies, documents, screenshots, empty frames, drawings and some photos of screens). It cannot tell whose shop it is.
 3. **Fraud checks.** Image metadata, live-capture token, duplicate photos, batch consistency, bank PDF tampering, bill against payment, location mismatch.
 4. **Loan sizing.** A formula in [backend/sizing.py](backend/sizing.py):
    - revenue = the lower of *visible stock value × 30 ÷ turnover days* and *monthly bank inflow*
@@ -44,7 +42,7 @@ backend/
   models/           model files
   scripts/          model export, detector evaluation, retraining, map cache
   tests/
-frontend/app/       underwrite, dashboard, portfolio, audit, console
+frontend/app/       underwrite, site visit, field collection, dashboard, portfolio, audit, console
 docs/               model card, runbook, load test, data retention, pilot summary
 render.yaml         Render deployment (web, worker, database)
 ```
@@ -136,7 +134,8 @@ The report gives the average error and share within 25% by city, store size and 
 | `LOGIN_MAX_ATTEMPTS` | 5 | failed sign-ins allowed before a pause |
 | `PILOT_MODE` | 1 | nothing is auto-approved |
 | `ASSESSMENT_QUEUE` | `inline` | `worker` sends jobs to `worker.py` |
-| `MAX_CONCURRENT_ASSESSMENTS` | 2 | assessments run at once |
+| `MAX_CONCURRENT_ASSESSMENTS` | 2 | assessments run at once; use 1 on a single CPU |
+| `ORT_NUM_THREADS` | the container's CPU limit | model threads, for hosts that do not expose the limit |
 | `DPDP_MEDIA_TTL_SECONDS` | 3600 | uploaded files are deleted after this |
 | `REQUIRE_DPDP_CONSENT` | 0 | require a consent flag |
 | `STORAGE_BUCKET`, `STORAGE_ENDPOINT_URL`, `STORAGE_REGION`, `STORAGE_ACCESS_KEY_ID`, `STORAGE_SECRET_ACCESS_KEY` | local disk | S3-compatible storage |
