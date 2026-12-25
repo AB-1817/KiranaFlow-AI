@@ -353,16 +353,37 @@ export async function correctSizing(
 
 export async function loginOperator(
   email: string,
-  password: string
+  password: string,
+  mfaCode?: string
 ): Promise<{ access_token: string; token_type: string; user: OperatorUserInfo }> {
   const res = await fetch(`${API_BASE_URL}/v1/auth/login`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ email, password }),
+    body: JSON.stringify({ email, password, mfa_code: mfaCode || undefined }),
   })
   if (!res.ok) throw await parseErrorResponse(res)
   return res.json()
 }
+
+async function postAuth(path: string, body: unknown, sessionToken?: string): Promise<any> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+  if (sessionToken) Object.assign(headers, buildCredentialHeaders(sessionToken))
+  const res = await fetch(`${API_BASE_URL}/v1/auth/${path}`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(body),
+  })
+  if (!res.ok) throw await parseErrorResponse(res)
+  return res.json()
+}
+
+export const setupMfa = (sessionToken: string): Promise<{ secret: string }> =>
+  postAuth('mfa/setup', {}, sessionToken)
+
+export const enableMfa = (sessionToken: string, code: string) => postAuth('mfa/enable', { code }, sessionToken)
+
+export const resetPassword = (token: string, newPassword: string) =>
+  postAuth('password-reset', { token, new_password: newPassword })
 
 export async function createOperatorUser(
   adminToken: string,

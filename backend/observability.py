@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from app_config import is_local_env
 import contextvars
 import json
 import logging
@@ -29,7 +30,7 @@ class JsonFormatter(logging.Formatter):
 
 def configure_logging() -> None:
     handler = logging.StreamHandler()
-    if os.getenv("LOG_FORMAT", "json" if os.getenv("ENVIRONMENT") == "production" else "text") == "json":
+    if os.getenv("LOG_FORMAT", "text" if is_local_env() else "json") == "json":
         handler.setFormatter(JsonFormatter())
     else:
         handler.setFormatter(logging.Formatter("%(asctime)s | %(name)s | %(levelname)s | %(message)s"))

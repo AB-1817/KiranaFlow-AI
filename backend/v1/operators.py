@@ -28,6 +28,7 @@ from models_db import (
     OperatorUser,
     Tenant,
 )
+from accounts import check_totp, mfa_required
 from security import (
     ROLE_SCOPES,
     VALID_OPERATOR_ROLES,
@@ -63,6 +64,7 @@ class CreateOperatorRequest(BaseModel):
 class LoginRequest(BaseModel):
     email: str = Field(..., min_length=5, max_length=160)
     password: str = Field(..., min_length=1, max_length=128)
+    mfa_code: Optional[str] = Field(default=None, max_length=12)
 
 
 class ReviewOverrideRequest(BaseModel):
@@ -199,6 +201,10 @@ def login_operator(
     if user is None or not user.is_active or not verify_password(body.password, user.password_hash):
         raise HTTPException(401, {"error": "INVALID_CREDENTIALS", "message": "Invalid email or password."})
 
+    if user.mfa_enabled and not check_totp(user, body.mfa_code):
+        error = "INVALID_MFA_CODE" if body.mfa_code else "MFA_REQUIRED"
+        raise HTTPException(401, {"error": error, "message": "Enter the 6-digit code from your authenticator app."})
+
     rate_limiter.clear(email_bucket, db=db)
     user.last_login_at = utcnow()
     db.add(user)
@@ -225,6 +231,8 @@ def login_operator(
             "full_name": user.full_name,
             "role": user.role,
             "scopes": sorted(ROLE_SCOPES.get(user.role, frozenset())),
+            "mfa_enabled": user.mfa_enabled,
+            "mfa_required": mfa_required(),
         },
     }
 
@@ -365,6 +373,11 @@ def review_v1_override_request(
                 "error": "OPERATOR_LOGIN_REQUIRED",
                 "message": "Only a logged-in operator can approve or reject an override. API keys cannot.",
             },
+        )
+    if mfa_required() and not auth.operator_user.mfa_enabled:
+        raise HTTPException(
+            403,
+            {"error": "MFA_ENROLLMENT_REQUIRED", "message": "Set up a second factor before approving decisions."},
         )
     req_row = (
         db.query(DecisionApprovalRequest)

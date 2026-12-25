@@ -12,6 +12,7 @@ Three-layer free open-source architecture:
 
 from __future__ import annotations
 
+from app_config import is_local_env
 import logging
 import os
 import threading
@@ -101,7 +102,7 @@ def strict_models() -> bool:
     flag = os.environ.get("REQUIRE_GATEKEEPER", "").strip()
     if flag:
         return flag == "1"
-    return os.environ.get("ENVIRONMENT", "").lower() == "production"
+    return not is_local_env()
 
 
 def missing_models() -> List[str]:

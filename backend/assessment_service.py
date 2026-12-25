@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from app_config import is_local_env
 import ipaddress
 import json
 import logging
@@ -238,7 +239,7 @@ def validate_webhook_url(url: str, *, resolve_dns: bool = False) -> str:
     scheme = parsed.scheme.lower()
     if scheme not in ("https", "http"):
         raise ValueError("Webhook URL must use http:// or https://.")
-    if os.getenv("ENVIRONMENT", "").lower() == "production" and scheme != "https":
+    if not is_local_env() and scheme != "https":
         if os.getenv("ALLOW_HTTP_WEBHOOKS", "0") != "1":
             raise ValueError("Production webhooks must use https://.")
     if parsed.username or parsed.password:

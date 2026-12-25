@@ -18,6 +18,7 @@ import {
   revokeApiKey,
 } from '@/lib/api'
 import { loadB2BCredentials, saveB2BCredentials } from '@/lib/store'
+import OperatorSecurity from '@/components/OperatorSecurity'
 import { ApiKeyInfo, OperatorUserInfo, TenantInfo, UsageMetricsResponse, WebhookInfo } from '@/types'
 
 const ALL_SCOPES = [
@@ -103,6 +104,7 @@ export default function ConsolePage() {
   const [opRole, setOpRole] = useState('credit_analyst')
   const [loginEmail, setLoginEmail] = useState('')
   const [loginPassword, setLoginPassword] = useState('')
+  const [loginCode, setLoginCode] = useState('')
   const [activeOperatorEmail, setActiveOperatorEmail] = useState('')
   const [activeOperatorRole, setActiveOperatorRole] = useState('')
   const [statusMsg, setStatusMsg] = useState<string | null>(null)
@@ -278,7 +280,7 @@ export default function ConsolePage() {
     setErrMsg(null)
     setStatusMsg(null)
     try {
-      const res = await loginOperator(loginEmail.trim(), loginPassword)
+      const res = await loginOperator(loginEmail.trim(), loginPassword, loginCode.trim())
       saveB2BCredentials({
         operatorToken: res.access_token,
         operatorEmail: res.user.email,
@@ -288,6 +290,7 @@ export default function ConsolePage() {
       setActiveOperatorEmail(res.user.email)
       setActiveOperatorRole(res.user.role)
       setLoginPassword('')
+      setLoginCode('')
       setStatusMsg(`Signed in as ${res.user.email} (${res.user.role})`)
     } catch (err: any) {
       setErrMsg(err.message || 'Operator login failed')
@@ -702,9 +705,19 @@ export default function ConsolePage() {
               onChange={e => setLoginPassword(e.target.value)}
               className="input text-xs py-2"
             />
+            <input
+              inputMode="numeric"
+              aria-label="Authenticator code, if set up"
+              placeholder="Authenticator code (if set up)"
+              value={loginCode}
+              onChange={e => setLoginCode(e.target.value)}
+              className="input text-xs py-2 mono"
+            />
           </div>
           <button type="submit" className="btn-primary text-xs px-4 py-2">Sign In Operator</button>
         </form>
+
+        <OperatorSecurity sessionToken={activeOperatorEmail ? loadB2BCredentials().operatorToken || '' : ''} />
 
         <form onSubmit={handleCreateOperator} className="card p-5 space-y-3">
           <p className="title">Provision Team RBAC User</p>
