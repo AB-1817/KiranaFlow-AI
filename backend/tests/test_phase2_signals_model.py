@@ -509,7 +509,7 @@ def test_predict_wires_real_shap_pune_geo_bank_and_payment_mismatch(
         resp = client.post(
             "/predict",
             files=files,
-            data={"lat": "18.5204", "lon": "73.8567", "inventory_days": "25", "receivable_days": "5", "payable_days": "15"},
+            data={"lat": "18.5204", "lon": "73.8567", "inventory_days": "25", "receivable_days": "5", "payable_days": "0"},
         )
     finally:
         for _, tup in files:

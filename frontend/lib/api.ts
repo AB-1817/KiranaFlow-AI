@@ -82,6 +82,7 @@ export async function submitPrediction(
     idempotencyKey?: string
     consentGranted?: boolean
     consentId?: string
+    captureToken?: string
   }
 ): Promise<PredictionResponse> {
   const formData = new FormData()
@@ -100,6 +101,7 @@ export async function submitPrediction(
   if (options?.externalRefId) formData.append('external_ref_id', options.externalRefId)
   if (options?.consentGranted !== undefined) formData.append('consent_granted', String(options.consentGranted))
   if (options?.consentId) formData.append('consent_id', options.consentId)
+  if (options?.captureToken) formData.append('capture_token', options.captureToken)
 
   const useB2B = Boolean(options?.apiKey && options.apiKey.trim())
   const url = useB2B ? `${API_BASE_URL}/v1/assessments` : `${API_BASE_URL}/predict`
@@ -140,6 +142,12 @@ export async function submitPrediction(
     } as PredictionResponse
   }
   return data as PredictionResponse
+}
+
+export async function getCaptureToken(): Promise<string> {
+  const response = await fetch(`${API_BASE_URL}/capture-token`, { method: 'POST' })
+  if (!response.ok) throw await parseErrorResponse(response)
+  return (await response.json()).capture_token
 }
 
 export async function checkHealth(): Promise<HealthStatus> {

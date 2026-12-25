@@ -228,6 +228,13 @@ class DemoResult(Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
+class UsedCaptureToken(Base):
+    __tablename__ = "used_capture_tokens"
+
+    nonce: Mapped[str] = mapped_column(String(64), primary_key=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
 class RateLimitEvent(Base):
     __tablename__ = "rate_limit_events"
     __table_args__ = (

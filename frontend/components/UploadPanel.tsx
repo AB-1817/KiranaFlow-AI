@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from 'react'
 import dynamic from 'next/dynamic'
+import { getCaptureToken } from '@/lib/api'
 import { UploadedFile } from '@/types'
 
 interface Props {
@@ -53,6 +54,7 @@ export default function UploadPanel({
   const camVideoRef  = useRef<HTMLVideoElement>(null)
   const camCanvasRef = useRef<HTMLCanvasElement>(null)
   const camStreamRef = useRef<MediaStream | null>(null)
+  const captureTokenRef = useRef<string | undefined>(undefined)
   const bankRef      = useRef<HTMLInputElement>(null)
   const billRef      = useRef<HTMLInputElement>(null)
   const receiptRef   = useRef<HTMLInputElement>(null)
@@ -92,6 +94,10 @@ export default function UploadPanel({
         audio: false,
       })
       camStreamRef.current = stream
+      // Without a token the photos are still accepted, at the ordinary trust level.
+      getCaptureToken()
+        .then(token => { captureTokenRef.current = token })
+        .catch(() => { captureTokenRef.current = undefined })
       setCameraOpen(true)
       setTimeout(() => {
         if (camVideoRef.current) {
@@ -116,7 +122,7 @@ export default function UploadPanel({
     cvs.toBlob(blob => {
       if (!blob) return
       const f = new File([blob], `live_capture_${Date.now()}.jpg`, { type: 'image/jpeg' })
-      setStorePhotos([...storePhotos, { file: f, preview: URL.createObjectURL(f) }].slice(0, 5))
+      setStorePhotos([...storePhotos, { file: f, preview: URL.createObjectURL(f), captureToken: captureTokenRef.current }].slice(0, 5))
     }, 'image/jpeg', 0.92)
   }
 

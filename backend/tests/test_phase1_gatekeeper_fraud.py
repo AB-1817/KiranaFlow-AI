@@ -377,7 +377,7 @@ def test_duplicate_and_spoofed_submissions_zero_loan(tmp_path: Path, monkeypatch
     assert d1["decision_status"] in ("AUTO_APPROVE", "MANUAL_REVIEW")
     assert d1["trust_score"] > 0.8
 
-    # Second submission of same images MUST trigger duplicate veto -> 0 loan & REJECTED_FRAUD
+    # A retry on the public demo is not fraud (lenders' /v1 keeps the database check).
     r2 = client.post(
         "/predict",
         files=_open_files_payload(imgs),
@@ -385,13 +385,8 @@ def test_duplicate_and_spoofed_submissions_zero_loan(tmp_path: Path, monkeypatch
     )
     assert r2.status_code == 200
     d2 = r2.json()
-    assert d2["duplicate_detected"] is True
-    assert "duplicate_evidence_detected" in d2["fraud_flags"]
-    assert d2["trust_score"] == 0.0
-    assert d2["recommended_loan_amount"] == 0
-    assert d2["monthly_revenue"] == 0
-    assert d2["safe_loan_band"] == "INELIGIBLE"
-    assert d2["decision_status"] == "REJECTED_FRAUD"
+    assert d2["duplicate_detected"] is False
+    assert d2["recommended_loan_amount"] == d1["recommended_loan_amount"]
 
     # Intra-batch duplicate (3 copies of same fresh image) -> 0 loan & REJECTED_FRAUD
     fresh = _make_exif_image(tmp_path / "fresh_copy.jpg", seed=205, lat=18.5204, lon=73.8567)

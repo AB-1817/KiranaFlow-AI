@@ -191,6 +191,8 @@ export interface GatekeeperRejectionDetail {
 export interface UploadedFile {
   file: File
   preview?: string
+  /** Set only on photos taken with the in-app camera. */
+  captureToken?: string
 }
 
 export interface FlashcardData {

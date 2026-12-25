@@ -172,6 +172,10 @@ export default function Home() {
           apiKey: authToken || null,
           consentGranted,
           consentId: `dpdp_web_${Date.now()}`,
+          // The token counts only when every store photo came from the in-app camera.
+          captureToken: storePhotos.every(p => p.captureToken)
+            ? storePhotos[storePhotos.length - 1]?.captureToken
+            : undefined,
         }
       )
       saveAssessment(res)

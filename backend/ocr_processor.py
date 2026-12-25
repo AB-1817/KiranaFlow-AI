@@ -7,6 +7,8 @@ tesseract binary explicitly so /health never reports false readiness.
 
 from __future__ import annotations
 
+from datetime import date, datetime
+
 import logging
 import os
 import re
@@ -192,30 +194,51 @@ def process_payment_receipt(image_path: str) -> Dict[str, Any]:
         }
 
 
+def _as_date(value: Any) -> Optional[date]:
+    text = str(value or "").strip()
+    for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%d/%m/%y", "%d-%m-%y", "%d %b %Y", "%d %B %Y"):
+        try:
+            return datetime.strptime(text, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
 def reconcile_bill_and_payment(
     bill_data: Optional[Dict[str, Any]],
     receipt_data: Optional[Dict[str, Any]],
+    payable_days: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Reconcile supplier bill date against payment receipt date (ported from kirana_proto/app.py)."""
-    if not receipt_data:
-        return {"status": "not_provided", "bill_date": (bill_data or {}).get("document_date"), "payment_date": None}
+    """Accept payment within the declared supplier credit plus a grace period.
 
+    Flags payment before the bill, very late payment and a different amount.
+    """
     bill_date = (bill_data or {}).get("document_date")
-    payment_date = receipt_data.get("payment_date")
-
+    if not receipt_data:
+        return {"status": "not_provided", "bill_date": bill_date, "payment_date": None}
     if receipt_data.get("status") == "binary_missing":
         return {"status": "ocr_binary_missing", "bill_date": bill_date, "payment_date": None}
 
-    if bill_date and payment_date:
-        matched = (str(bill_date) == str(payment_date))
-        return {
-            "status": "matched" if matched else "mismatch",
-            "bill_date": bill_date,
-            "payment_date": payment_date,
-        }
+    payment_date = receipt_data.get("payment_date")
+    result: Dict[str, Any] = {"bill_date": bill_date, "payment_date": payment_date}
+    reasons = []
 
-    return {
-        "status": "insufficient_data",
-        "bill_date": bill_date,
-        "payment_date": payment_date,
-    }
+    billed = (bill_data or {}).get("total_amount")
+    paid = receipt_data.get("total_amount")
+    if billed and paid and abs(float(billed) - float(paid)) > max(1.0, 0.01 * float(billed)):
+        reasons.append("amount_differs")
+
+    bill_day, pay_day = _as_date(bill_date), _as_date(payment_date)
+    if bill_day and pay_day:
+        allowed = int(max(payable_days or 0, 0)) + int(os.getenv("PAYMENT_GRACE_DAYS", "7") or 7)
+        delta = (pay_day - bill_day).days
+        if delta < 0:
+            reasons.append("paid_before_bill")
+        elif delta > allowed:
+            reasons.append("paid_very_late")
+
+    if reasons:
+        return {"status": "mismatch", "reasons": reasons, **result}
+    if bill_day and pay_day:
+        return {"status": "matched", **result}
+    return {"status": "insufficient_data", **result}

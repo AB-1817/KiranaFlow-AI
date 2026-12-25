@@ -30,6 +30,7 @@ jobs:
           - phase7_enterprise_hardening
           - security_controls
           - reliability
+          - fairness
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

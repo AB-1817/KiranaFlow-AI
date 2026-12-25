@@ -28,6 +28,7 @@ from sqlalchemy import text
 
 from assessment_service import process_pending_jobs, purge_expired_media_artifacts
 from calibration import apply_dynamic_confidence_calibration
+from capture import consume_capture_token, issue_capture_token, release_capture_token
 from concurrency import run_heavy
 from db import get_engine, get_session_factory, init_db
 from demo import demo_rate_limit, load_demo_result, purge_expired_demo_results, save_demo_result
@@ -535,10 +536,6 @@ def _get_fraud_flags(
     if density < 0.15 and inventory_days is not None and inventory_days > 15:
         flags.append("Visual Contradiction: Empty shelves but high claimed inventory days")
         stock_trust = min(stock_trust, 0.60)
-    if not bank_parsed and "Bank statement parsing incomplete" not in flags:
-        flags.append("Bank statement parsing incomplete")
-    if not bill_parsed and "Supplier bill value unverified" not in flags:
-        flags.append("Supplier bill value unverified")
 
     return {"flags": list(dict.fromkeys(flags)), "stock_trust": stock_trust}
 
@@ -744,6 +741,7 @@ def _build_risk_flags(
             "camera_fingerprint",
             "video_context",
             "payment_bill_date_mismatch",
+            "payment_bill_amount_mismatch",
             "bank_vs_vision_revenue_divergence",
         ))
         for f in fraud_flags
@@ -850,6 +848,7 @@ def execute_underwriting_session(
     calibration_tenant_id: Optional[str] = None,
     consent_granted: bool = True,
     consent_id: Optional[str] = None,
+    live_capture: bool = False,
 ) -> Tuple[PredictionResponse, Dict[str, Any]]:
     """Shared fail-closed underwriting pipeline used by both /predict and /v1/assessments."""
     # ── Step 1: Pixel & File Integrity Pre-Check ──────────────────────────
@@ -940,6 +939,7 @@ def execute_underwriting_session(
             lat,
             lon,
             original_filenames=original_filenames,
+            **({"live_capture": True} if live_capture else {}),
         )
 
     # ── Step 6: Intra-Batch & Historical Duplicate Check ──────────────────
@@ -953,7 +953,8 @@ def execute_underwriting_session(
     if duplicate_auditor is not None:
         dup_audit = duplicate_auditor(image_paths)
     elif FRAUD_AVAILABLE and audit_batch_duplicates is not None:
-        dup_audit = audit_batch_duplicates(image_paths, persist_new=True)
+        # Public demo: compare within this upload only, so a retry is not called fraud.
+        dup_audit = audit_batch_duplicates(image_paths, persist_new=False, check_history=False)
 
     duplicate_detected = bool(dup_audit.get("duplicate_detected", False))
 
@@ -1011,12 +1012,16 @@ def execute_underwriting_session(
         "payment_date": None,
     }
     if (bill_ocr_res is not None or receipt_ocr_res is not None) and reconcile_bill_and_payment is not None:
-        payment_recon = reconcile_bill_and_payment(bill_ocr_res, receipt_ocr_res)
+        payment_recon = reconcile_bill_and_payment(bill_ocr_res, receipt_ocr_res, payable_days=payable_days)
 
     payment_trust = 1.0
     extra_doc_flags: List[str] = list(truth_flags)
     if payment_recon.get("status") == "mismatch":
-        extra_doc_flags.append("PAYMENT_BILL_DATE_MISMATCH")
+        reasons = payment_recon.get("reasons", [])
+        if "amount_differs" in reasons:
+            extra_doc_flags.append("PAYMENT_BILL_AMOUNT_MISMATCH")
+        if any(r != "amount_differs" for r in reasons) or not reasons:
+            extra_doc_flags.append("PAYMENT_BILL_DATE_MISMATCH")
         payment_trust = 0.45
 
     # ── Step 8: Geo Intelligence ──────────────────────────────────────────
@@ -1107,6 +1112,19 @@ def execute_underwriting_session(
         receivable_days=receivable_days,
         payable_days=payable_days,
     )
+
+    # Absent documents lower confidence, never trust.
+    missing_evidence = [
+        label
+        for label, absent in (
+            ("bank_statement", not bank_data.get("parsed")),
+            ("supplier_bill", not bill_data.get("parsed")),
+            ("location", lat is None or lon is None),
+        )
+        if absent
+    ]
+    if "location" in missing_evidence:
+        financials["confidence_score"] = round(min(float(financials["confidence_score"]), 0.70), 3)
 
     bank_inflow = float(bank_data.get("estimated_monthly_inflow") or 0.0)
     est_rev_val = float(financials.get("monthly_revenue") or 0.0)
@@ -1214,6 +1232,8 @@ def execute_underwriting_session(
         "calibration_samples": cal_meta.get("sample_count", 0),
         "vision_valuation_mode": vision.get("calibration_note", "uncalibrated_unit_proxy_120_inr"),
         "faces_blurred": faces_blurred,
+        "missing_evidence": missing_evidence,
+        "live_capture": "live_capture_unverified" in exif_audit.get("flags", []),
         "consent_granted": bool(consent_granted),
         "consent_id": consent_id,
     }
@@ -1290,6 +1310,7 @@ async def predict(
     shop_video: Optional[UploadFile] = File(None, description="Optional 1-minute shop video (MP4/MOV/AVI/MKV)"),
     consent_granted: bool = Form(True, description="DPDP merchant consent confirmation"),
     consent_id: Optional[str] = Form(None, description="Client DPDP consent receipt ID"),
+    capture_token: Optional[str] = Form(None, description="Token from /capture-token for in-app camera photos"),
 ):
     """Main underwriting endpoint with Stage-1 gatekeeper and hard fraud vetos."""
     if len(store_photos) < 3:
@@ -1378,6 +1399,8 @@ async def predict(
         except Exception:
             cal_db = None
 
+        capture_id = consume_capture_token(capture_token)
+        assessed = False
         try:
             resp, _ = await run_heavy(
                 execute_underwriting_session,
@@ -1400,10 +1423,14 @@ async def predict(
                 calibration_tenant_id=None,
                 consent_granted=consent_granted,
                 consent_id=consent_id,
+                live_capture=capture_id is not None,
             )
+            assessed = True
             save_demo_result(session_id, resp.model_dump(mode="json"))
             return resp
         finally:
+            if not assessed:
+                release_capture_token(capture_id)
             if cal_db is not None:
                 try:
                     cal_db.close()
@@ -1420,6 +1447,12 @@ async def predict(
             shutil.rmtree(session_dir, ignore_errors=True)
         except Exception:
             pass
+
+
+@app.post("/capture-token", dependencies=[Depends(demo_rate_limit)])
+def create_capture_token():
+    """Issued when the in-app camera opens; single use."""
+    return {"capture_token": issue_capture_token()}
 
 
 # ── Standalone utility endpoints ──────────────────────────────────────────────

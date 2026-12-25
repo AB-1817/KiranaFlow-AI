@@ -46,6 +46,7 @@ from assessment_service import (
     validate_webhook_url,
 )
 from calibration import OUTCOME_STATUS_SCORES, compute_empirical_calibration
+from capture import consume_capture_token, release_capture_token
 from concurrency import run_heavy
 from db import get_db, get_session_factory
 from demo import client_ip, ip_key
@@ -723,6 +724,7 @@ async def create_v1_assessment(
     retain_media: bool = Form(False),
     consent_granted: bool = Form(True),
     consent_id: Optional[str] = Form(None),
+    capture_token: Optional[str] = Form(None),
     auth: AuthContext = Depends(require_scopes("assessments:write", enforce_quota=True)),
     db: Session = Depends(get_db),
 ):
@@ -806,6 +808,8 @@ async def create_v1_assessment(
             details={"consent_id": effective_consent_id, "consent_granted": bool(consent_granted)},
         )
 
+    capture_id = consume_capture_token(capture_token)
+
     if async_mode:
         queued_for_worker = os.getenv("ASSESSMENT_QUEUE", "inline").lower() == "worker"
         if queued_for_worker:
@@ -828,6 +832,7 @@ async def create_v1_assessment(
                     retain_media=retain_media,
                     consent_granted=bool(consent_granted),
                     consent_id=effective_consent_id,
+                    live_capture=capture_id is not None,
                 ),
             },
         )
@@ -891,6 +896,7 @@ async def create_v1_assessment(
             calibration_tenant_id=auth.tenant.id,
             consent_granted=bool(consent_granted),
             consent_id=effective_consent_id,
+            live_capture=capture_id is not None,
         )
         latency_ms = (time.perf_counter() - t0) * 1000.0
         formatted = _complete_assessment_row(
@@ -905,6 +911,7 @@ async def create_v1_assessment(
         return JSONResponse(status_code=200, content=formatted, headers=_rate_headers(auth))
 
     except HTTPException as he:
+        release_capture_token(capture_id)
         latency_ms = (time.perf_counter() - t0) * 1000.0
         detail = he.detail if isinstance(he.detail, dict) else {"message": str(he.detail)}
         reasons = list(detail.get("reason_codes", []))
