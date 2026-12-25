@@ -1,0 +1,96 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: backend (${{ matrix.suite }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        suite:
+          - phase1_gatekeeper_fraud
+          - phase2_signals_model
+          - phase3_b2b_api
+          - phase4_e2e_browser
+          - phase5_onnx_deploy
+          - phase6_calibration_pilot
+          - phase7_enterprise_hardening
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: backend/requirements*
+      - name: Install system packages
+        run: sudo apt-get update && sudo apt-get install -y tesseract-ocr libgl1
+      - name: Install Python packages
+        working-directory: backend
+        run: |
+          pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          pip install -c requirements.lock -r requirements-dev.txt
+      - name: Cache SigLIP weights
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/huggingface
+            backend/models/siglip_vision.onnx
+          key: siglip-${{ hashFiles('backend/scripts/export_onnx_models.py', 'backend/gatekeeper.py') }}
+      - name: Export SigLIP to ONNX
+        working-directory: backend
+        run: |
+          test -f models/siglip_vision.onnx && exit 0
+          python -c "from huggingface_hub import snapshot_download; snapshot_download('google/siglip-base-patch16-224')"
+          PYTHONPATH=.:scripts python -c "from export_onnx_models import export_siglip_vision_to_onnx as export, MODELS_DIR as m; export(m / 'siglip_vision.onnx', m / 'siglip_prompts.npz')"
+      - uses: actions/setup-node@v4
+        if: matrix.suite == 'phase4_e2e_browser'
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Build frontend and install browser
+        if: matrix.suite == 'phase4_e2e_browser'
+        run: |
+          (cd frontend && npm ci && npm run build)
+          python -m playwright install --with-deps chromium
+      - name: Run tests
+        working-directory: backend
+        run: python -m pytest tests/test_${{ matrix.suite }}.py -v
+
+  frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npx tsc --noEmit
+      - run: npm run lint
+      - run: npm run build
+
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t kiranaflow-backend backend

@@ -30,6 +30,7 @@ import geoutils  # noqa: E402
 import ocr_processor  # noqa: E402
 import osm_cache  # noqa: E402
 from population_data import PopulationDatasetManager  # noqa: E402
+from scripts.prewarm_osm_cache import import_nagpur_overpass_dump  # noqa: E402
 
 
 # ── Helpers & Isolation ───────────────────────────────────────────────────────
@@ -223,7 +224,10 @@ def test_geo_provenance_cached_and_live_timeout_enforced(
     assert recorded_timeouts and max(recorded_timeouts) <= 5
 
 
-def test_real_nagpur_snapshot_in_repo_cache_matches():
+def test_real_nagpur_snapshot_in_repo_cache_matches(tmp_path, monkeypatch):
+    # .osm_cache/ is gitignored, so build it from the committed Overpass snapshot.
+    monkeypatch.setattr(osm_cache, "_CACHE_DIR", tmp_path / "osm_cache")
+    assert import_nagpur_overpass_dump()
     bundle = geoutils.build_geo_feature_bundle(
         lat=21.1458,
         lon=79.0882,
