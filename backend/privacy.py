@@ -23,6 +23,10 @@ except Exception:
     _FACE_CASCADE = None
 
 
+def face_blur_available() -> bool:
+    return bool(CV2_AVAILABLE and _FACE_CASCADE is not None and not _FACE_CASCADE.empty())
+
+
 def blur_faces_in_pil_image(img: Image.Image) -> Tuple[Image.Image, int]:
     """Blur human faces detected in a storefront image before persisting thumbnails."""
     rgb = img.convert("RGB")

@@ -28,9 +28,12 @@ from sqlalchemy import text
 
 from assessment_service import process_pending_jobs, purge_expired_media_artifacts
 from calibration import apply_dynamic_confidence_calibration
+from concurrency import run_heavy
 from db import get_engine, get_session_factory, init_db
 from demo import demo_rate_limit, load_demo_result, purge_expired_demo_results, save_demo_result
-from privacy import blur_faces_in_pil_image
+from observability import RequestIdMiddleware, configure_error_alerts, configure_logging
+from privacy import blur_faces_in_pil_image, face_blur_available
+import storage
 from routers_v1 import router as v1_router
 from uploads import RequestSizeLimitMiddleware, save_upload
 
@@ -105,8 +108,11 @@ except Exception as _e:
     logging.getLogger("kiranaflow.api").warning(f"fusion_engine unavailable: {_e}")
 
 from gatekeeper import (
+    GatekeeperUnavailableError,
     evaluate_single_image,
     get_gatekeeper_status,
+    missing_models,
+    strict_models,
     precheck_batch_integrity,
     validate_store_batch,
 )
@@ -127,22 +133,23 @@ REPORT_THUMBS_DIR = TEMP_UPLOADS_DIR / "_report_thumbs"
 REPORT_THUMBS_DIR.mkdir(parents=True, exist_ok=True)
 THUMB_TTL_SECONDS = 3600
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(name)s | %(levelname)s | %(message)s",
-)
+configure_logging()
 logger = logging.getLogger("kiranaflow.api")
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     logger.info("KiranaFlow AI backend starting up...")
+    configure_error_alerts()
     init_db()
     purge_expired_media_artifacts(TEMP_UPLOADS_DIR, REPORT_THUMBS_DIR)
     try:
         sess = get_session_factory()()
         try:
             purge_expired_demo_results(sess)
-            job_stats = process_pending_jobs(sess, max_jobs=10)
+            worker_mode = os.getenv("ASSESSMENT_QUEUE", "inline").lower() == "worker"
+            job_stats = process_pending_jobs(
+                sess, max_jobs=10, exclude_types=("assessment_run",) if worker_mode else ()
+            )
             if job_stats["processed"] > 0:
                 logger.info(f"Recovered startup async jobs: {job_stats}")
         finally:
@@ -181,6 +188,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.add_middleware(RequestIdMiddleware)
 app.include_router(v1_router)
 
 
@@ -348,24 +356,32 @@ async def health_live():
 
 
 @app.get("/health/ready")
-async def health_ready():
+def health_ready():
     """Strict readiness probe verifying ML models + database connectivity (503 when not ready)."""
     model_path = _resolve_model_path()
     pkl_ready = bool(FUSION_AVAILABLE and load_pkl_model is not None and load_pkl_model() is not None)
     db_ok = False
-    db_error = None
     try:
         eng = get_engine()
         with eng.connect() as conn:
             conn.execute(text("SELECT 1"))
         db_ok = True
     except Exception as exc:
-        db_error = str(exc)
+        logger.error(f"Readiness database check failed: {exc}")
 
     ready = bool((model_path is not None) and YOLO_AVAILABLE and pkl_ready and GEO_AVAILABLE and FUSION_AVAILABLE and db_ok)
+    missing: List[str] = []
+    if strict_models():
+        missing = missing_models()
+        if not face_blur_available():
+            missing.append("face_blur")
+        if os.getenv("ASSESSMENT_QUEUE", "").lower() == "worker" and not storage.remote_enabled():
+            missing.append("object_storage")
+        ready = ready and not missing
     payload = {
         "ready": ready,
-        "database": "ok" if db_ok else f"error: {db_error}",
+        "missing": missing,
+        "database": "ok" if db_ok else "error",
         "vision_runtime": get_vision_runtime(),
         "model_path": str(model_path) if model_path else None,
         "pkl_model_loaded": pkl_ready,
@@ -387,12 +403,17 @@ def _save_report_thumbnail(src_image_path: str, session_id: str) -> int:
                 p.unlink(missing_ok=True)
         except Exception:
             pass
+    if not face_blur_available():
+        logger.error("Face blurring is unavailable; no thumbnail is stored.")
+        return 0
     try:
         with Image.open(src_image_path) as im:
             thumb = im.convert("RGB")
             thumb.thumbnail((512, 512))
             blurred_thumb, faces_blurred = blur_faces_in_pil_image(thumb)
-            blurred_thumb.save(REPORT_THUMBS_DIR / f"{session_id}.jpg", format="JPEG", quality=85)
+            thumb_path = REPORT_THUMBS_DIR / f"{session_id}.jpg"
+            blurred_thumb.save(thumb_path, format="JPEG", quality=85)
+            storage.publish_thumbnail(thumb_path)
             return faces_blurred
     except Exception as e:
         logger.debug(f"[{session_id}] Could not create report thumbnail: {e}")
@@ -793,10 +814,9 @@ def generate_report(body: ReportRequest):
     try:
         from pdf_generator import generate_sanction_report
 
-        thumb_path = REPORT_THUMBS_DIR / f"{body.session_id}.jpg"
         pdf_buffer = generate_sanction_report(
             stored,
-            storefront_image_path=str(thumb_path) if thumb_path.exists() else None,
+            storefront_image_path=storage.fetch_thumbnail(REPORT_THUMBS_DIR, body.session_id),
             demo=True,
         )
         return StreamingResponse(
@@ -845,6 +865,15 @@ def execute_underwriting_session(
             },
         )
 
+    if strict_models():
+        unavailable = missing_models()
+        if unavailable:
+            logger.error(f"[{session_id}] Refusing assessment; models unavailable: {unavailable}")
+            raise HTTPException(
+                status_code=503,
+                detail={"error": "GATEKEEPER_UNAVAILABLE", "message": "Store verification is unavailable."},
+            )
+
     # ── Step 2: YOLO Vision Extraction (store photos only, fail-closed) ───
     try:
         vision = extract_vision_features(image_paths)
@@ -864,7 +893,10 @@ def execute_underwriting_session(
         )
 
     # ── Step 3: Stage-1 Store Domain Gatekeeper (HTTP 422) ────────────────
-    gatekeeper_res = validate_store_batch(image_paths, vision_features=vision)
+    try:
+        gatekeeper_res = validate_store_batch(image_paths, vision_features=vision)
+    except GatekeeperUnavailableError as gue:
+        raise HTTPException(status_code=503, detail={"error": "GATEKEEPER_UNAVAILABLE", "message": str(gue)})
     if not gatekeeper_res["passed"]:
         logger.warning(f"[{session_id}] Stage-1 Gatekeeper rejected upload: {gatekeeper_res['reason_codes']}")
         raise HTTPException(
@@ -1347,7 +1379,8 @@ async def predict(
             cal_db = None
 
         try:
-            resp, _ = execute_underwriting_session(
+            resp, _ = await run_heavy(
+                execute_underwriting_session,
                 session_id=session_id,
                 session_dir=session_dir,
                 image_paths=image_paths,
@@ -1392,7 +1425,7 @@ async def predict(
 # ── Standalone utility endpoints ──────────────────────────────────────────────
 
 @app.post("/vision/analyze", dependencies=[Depends(demo_rate_limit)])
-async def analyze_single_image(file: UploadFile = File(...)):
+def analyze_single_image(file: UploadFile = File(...)):
     """Standalone YOLO + Stage-1 gatekeeper endpoint for a single image."""
     if not file.content_type or not file.content_type.startswith("image/"):
         raise HTTPException(400, "File must be an image (JPG/PNG).")
@@ -1405,6 +1438,8 @@ async def analyze_single_image(file: UploadFile = File(...)):
         img_path = session_dir / f"image{ext}"
         save_upload(file, img_path)
 
+        if strict_models() and missing_models():
+            raise HTTPException(503, {"error": "GATEKEEPER_UNAVAILABLE"})
         integrity = precheck_batch_integrity([str(img_path)])
         if not integrity["passed"]:
             raise HTTPException(
@@ -1428,7 +1463,7 @@ async def analyze_single_image(file: UploadFile = File(...)):
 
 
 @app.post("/bank/parse", dependencies=[Depends(demo_rate_limit)])
-async def parse_bank_statement(file: UploadFile = File(...)):
+def parse_bank_statement(file: UploadFile = File(...)):
     """Standalone bank statement parsing endpoint."""
     if not file.content_type or "pdf" not in file.content_type.lower():
         raise HTTPException(400, "File must be a PDF.")

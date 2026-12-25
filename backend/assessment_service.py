@@ -18,6 +18,7 @@ from urllib.parse import urlparse
 from sqlalchemy.orm import Session
 
 import fraudengine
+import storage
 from models_db import Assessment, AsyncJob, AuditLog, ImageFingerprint, Webhook
 from security import decrypt_webhook_secret, record_audit_log, sign_webhook_payload, utcnow
 
@@ -199,6 +200,11 @@ def purge_expired_media_artifacts(
                     purged += 1
             except Exception:
                 continue
+
+    try:
+        purged += storage.purge_remote(ttl)
+    except Exception as exc:
+        logger.warning(f"Object storage purge failed: {exc}")
 
     if purged > 0 and db is not None:
         record_audit_log(
@@ -428,79 +434,140 @@ def dispatch_webhooks(
     return delivery_results
 
 
-def process_pending_jobs(db: Session, *, max_jobs: int = 10) -> Dict[str, int]:
-    """Process due durable retry/recovery jobs safely with exponential backoff."""
-    now = utcnow()
-    due_jobs = (
-        db.query(AsyncJob)
-        .filter(AsyncJob.status == "queued", AsyncJob.run_after <= now)
-        .order_by(AsyncJob.created_at.asc())
-        .limit(max_jobs)
-        .all()
+JobHandler = Callable[[Session, AsyncJob], None]
+
+# job_type -> (handler, on_dead_letter). A handler returns on success and raises to be retried.
+_JOB_HANDLERS: Dict[str, Any] = {}
+
+
+def register_job_handler(
+    job_type: str, handler: JobHandler, on_dead_letter: Optional[JobHandler] = None
+) -> None:
+    _JOB_HANDLERS[job_type] = (handler, on_dead_letter)
+
+
+def _retry_webhook(db: Session, job: AsyncJob) -> None:
+    payload = dict(job.payload_json or {})
+    hook = db.query(Webhook).filter(Webhook.id == payload.get("webhook_id")).first()
+    if hook is None or not hook.is_active:
+        return  # Webhook removed or inactive: close the retry.
+    res = _deliver_single_webhook(
+        db,
+        hook=hook,
+        event_name=str(payload.get("event_name") or "assessment.completed"),
+        delivery_id=str(payload.get("delivery_id") or job.id),
+        body_bytes=str(payload.get("body_json") or "{}").encode("utf-8"),
+        queue_retry_on_fail=False,
     )
-    processed = 0
-    succeeded = 0
-    dead_lettered = 0
+    if not res.get("delivered"):
+        raise RuntimeError(f"HTTP {res.get('status_code')}")
 
-    for job in due_jobs:
-        processed += 1
-        job.status = "running"
-        job.attempts = int(job.attempts or 0) + 1
-        job.updated_at = utcnow()
-        db.add(job)
-        db.commit()
 
-        ok = False
-        err_msg: Optional[str] = None
-        try:
-            if job.job_type == "webhook_retry":
-                payload = dict(job.payload_json or {})
-                hook = db.query(Webhook).filter(Webhook.id == payload.get("webhook_id")).first()
-                if hook is not None and hook.is_active:
-                    body_raw = str(payload.get("body_json") or "{}").encode("utf-8")
-                    res = _deliver_single_webhook(
-                        db,
-                        hook=hook,
-                        event_name=str(payload.get("event_name") or "assessment.completed"),
-                        delivery_id=str(payload.get("delivery_id") or job.id),
-                        body_bytes=body_raw,
-                        queue_retry_on_fail=False,
-                    )
-                    ok = bool(res.get("delivered"))
-                    if not ok:
-                        err_msg = f"HTTP {res.get('status_code')}"
-                else:
-                    ok = True  # Webhook removed or inactive — close retry cleanly
-        except Exception as exc:
-            err_msg = str(exc)
+register_job_handler("webhook_retry", _retry_webhook)
 
-        if ok:
-            job.status = "completed"
-            job.last_error = None
-            succeeded += 1
-        elif job.attempts >= job.max_attempts:
-            job.status = "dead_letter"
-            job.last_error = err_msg or "max_attempts_reached"
-            dead_lettered += 1
-            record_audit_log(
-                db,
-                tenant_id=job.tenant_id,
-                actor_type="system",
-                actor_id="durable_job_worker",
-                action="job.dead_letter",
-                resource_type="async_job",
-                resource_id=job.id,
-                details={"job_type": job.job_type, "resource_id": job.resource_id, "error": job.last_error},
-            )
+
+def claim_job(db: Session, job_id: str) -> Optional[AsyncJob]:
+    """Atomically move one queued job to running, so only one worker takes it."""
+    claimed = (
+        db.query(AsyncJob)
+        .filter(AsyncJob.id == job_id, AsyncJob.status == "queued")
+        .update(
+            {"status": "running", "attempts": AsyncJob.attempts + 1, "updated_at": utcnow()},
+            synchronize_session=False,
+        )
+    )
+    db.commit()
+    if claimed != 1:
+        return None
+    return db.query(AsyncJob).filter(AsyncJob.id == job_id).populate_existing().first()
+
+
+def _dead_letter(db: Session, job: AsyncJob, error: str) -> None:
+    job.status = "dead_letter"
+    job.last_error = error
+    job.updated_at = utcnow()
+    db.add(job)
+    db.commit()
+    record_audit_log(
+        db,
+        tenant_id=job.tenant_id,
+        actor_type="system",
+        actor_id="durable_job_worker",
+        action="job.dead_letter",
+        resource_type="async_job",
+        resource_id=job.id,
+        details={"job_type": job.job_type, "resource_id": job.resource_id, "error": error},
+    )
+    _, on_dead_letter = _JOB_HANDLERS.get(job.job_type, (None, None))
+    if on_dead_letter is not None:
+        on_dead_letter(db, job)
+
+
+def run_claimed_job(db: Session, job: AsyncJob) -> str:
+    """Execute a claimed job and record the outcome. Returns the new job status."""
+    job_id = job.id
+    handler, _ = _JOB_HANDLERS.get(job.job_type, (None, None))
+    try:
+        if handler is None:
+            raise RuntimeError(f"No handler for job type {job.job_type}")
+        handler(db, job)
+    except Exception as exc:
+        logger.warning(f"Job {job_id} attempt failed: {exc}")
+        db.rollback()
+        job = db.query(AsyncJob).filter(AsyncJob.id == job_id).first()
+        if job.attempts >= job.max_attempts:
+            _dead_letter(db, job, str(exc))
+            return "dead_letter"
+        job.status = "queued"
+        job.last_error = str(exc)
+        job.run_after = utcnow() + timedelta(seconds=15 * (2 ** job.attempts))
+    else:
+        job = db.query(AsyncJob).filter(AsyncJob.id == job_id).first()
+        job.status = "completed"
+        job.last_error = None
+    job.updated_at = utcnow()
+    db.add(job)
+    db.commit()
+    return job.status
+
+
+def requeue_stale_jobs(db: Session) -> int:
+    """Recover jobs left 'running' by a worker that died mid-run."""
+    stale_after = int(os.getenv("JOB_STALE_SECONDS", "600") or 600)
+    cutoff = utcnow() - timedelta(seconds=stale_after)
+    stale = db.query(AsyncJob).filter(AsyncJob.status == "running", AsyncJob.updated_at < cutoff).all()
+    for job in stale:
+        if job.attempts >= job.max_attempts:
+            _dead_letter(db, job, "worker_lost")
         else:
-            backoff = 15 * (2 ** job.attempts)
             job.status = "queued"
-            job.last_error = err_msg
-            job.run_after = utcnow() + timedelta(seconds=backoff)
+            job.last_error = "worker_lost"
+            job.run_after = utcnow()
+            job.updated_at = utcnow()
+            db.add(job)
+            db.commit()
+    return len(stale)
 
-        job.updated_at = utcnow()
-        db.add(job)
-        db.commit()
+
+def process_pending_jobs(
+    db: Session, *, max_jobs: int = 10, exclude_types: tuple = ()
+) -> Dict[str, int]:
+    """Process due jobs with exponential backoff."""
+    requeue_stale_jobs(db)
+    query = db.query(AsyncJob.id).filter(AsyncJob.status == "queued", AsyncJob.run_after <= utcnow())
+    if exclude_types:
+        query = query.filter(AsyncJob.job_type.notin_(exclude_types))
+    due_ids = [row[0] for row in query.order_by(AsyncJob.created_at.asc()).limit(max_jobs).all()]
+
+    processed = succeeded = dead_lettered = 0
+    for job_id in due_ids:
+        job = claim_job(db, job_id)
+        if job is None:
+            continue  # Another worker took it.
+        processed += 1
+        outcome = run_claimed_job(db, job)
+        succeeded += outcome == "completed"
+        dead_lettered += outcome == "dead_letter"
 
     return {"processed": processed, "succeeded": succeeded, "dead_lettered": dead_lettered}
 
@@ -517,6 +584,8 @@ def erase_assessment_media(
     """DPDP Right-to-Erasure: purge stored thumbnails (and optionally hashes) for an assessment."""
     thumb_deleted = False
     thumb_path = report_thumbs_dir / f"{assessment.id}.jpg"
+    if storage.delete_thumbnail(assessment.id):
+        thumb_deleted = True
     if thumb_path.exists():
         thumb_path.unlink(missing_ok=True)
         thumb_deleted = True

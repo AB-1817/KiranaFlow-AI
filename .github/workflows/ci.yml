@@ -29,6 +29,7 @@ jobs:
           - phase6_calibration_pilot
           - phase7_enterprise_hardening
           - security_controls
+          - reliability
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

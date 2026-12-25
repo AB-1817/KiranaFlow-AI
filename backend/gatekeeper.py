@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -91,7 +92,39 @@ def _extract_tensor(out: Any) -> Any:
     return out
 
 
+# Without the lock a second thread sees "load attempted" and silently skips the check.
+_model_load_lock = threading.RLock()
+
+
+def strict_models() -> bool:
+    """In production every gatekeeper model must be present; otherwise requests are refused."""
+    flag = os.environ.get("REQUIRE_GATEKEEPER", "").strip()
+    if flag:
+        return flag == "1"
+    return os.environ.get("ENVIRONMENT", "").lower() == "production"
+
+
+def missing_models() -> List[str]:
+    """Load the gatekeeper models and name any that cannot be used."""
+    missing = []
+    if _custom_semantic_fn is None and _load_siglip() is None:
+        missing.append("siglip")
+    if _custom_coco_fn is None and _load_coco_yolo() is None:
+        missing.append("coco")
+    return missing
+
+
 def _load_siglip() -> Optional[Any]:
+    with _model_load_lock:
+        return _load_siglip_unlocked()
+
+
+def _load_coco_yolo() -> Optional[Any]:
+    with _model_load_lock:
+        return _load_coco_yolo_unlocked()
+
+
+def _load_siglip_unlocked() -> Optional[Any]:
     """Lazily load SigLIP ONNX classifier (fast CPU path) or HF PyTorch fallback."""
     global _siglip_bundle, _siglip_load_attempted
     if _siglip_bundle is not None:
@@ -139,7 +172,7 @@ def _load_siglip() -> Optional[Any]:
         return None
 
 
-def _load_coco_yolo() -> Optional[Any]:
+def _load_coco_yolo_unlocked() -> Optional[Any]:
     """Lazily load YOLOv8n COCO ONNX (fast CPU path) or PyTorch fallback."""
     global _coco_model, _coco_load_attempted
     if _coco_model is not None:
@@ -435,6 +468,10 @@ def evaluate_single_image(
     }
 
 
+class GatekeeperUnavailableError(RuntimeError):
+    pass
+
+
 def validate_store_batch(
     image_paths: List[str],
     vision_features: Optional[Dict[str, Any]] = None,
@@ -464,6 +501,12 @@ def validate_store_batch(
             any_hard_veto = True
         batch_reasons.extend(verdict["reasons"])
 
+    # A model that fails at run time must not turn into a silently weaker check.
+    degraded = strict_models() and any(
+        v["integrity"]["passed"] and (v["semantic"] is None or v["coco_objects_count"] is None)
+        for v in per_image_verdicts
+    )
+
     total_detections = int((vision_features or {}).get("total_product_detections", 0))
     overall_density = float((vision_features or {}).get("shelf_density_index", 0.0))
 
@@ -473,6 +516,8 @@ def validate_store_batch(
         batch_reasons.append("INSUFFICIENT_SUPPLY_EVIDENCE")
 
     unique_reasons = list(dict.fromkeys(batch_reasons))
+    if degraded:
+        raise GatekeeperUnavailableError("A store-verification model is unavailable.")
     passed = (not any_hard_veto) and (valid_store_count >= 2) and (
         vision_features is None or (total_detections >= 5 and overall_density >= 0.02)
     )

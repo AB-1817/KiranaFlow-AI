@@ -34,7 +34,10 @@ from sqlalchemy.orm import Session
 from assessment_service import (
     audit_db_fingerprints,
     dispatch_webhooks,
+    claim_job,
     enqueue_async_job,
+    register_job_handler,
+    run_claimed_job,
     erase_assessment_media,
     format_v1_assessment_payload,
     persist_db_fingerprints,
@@ -43,6 +46,7 @@ from assessment_service import (
     validate_webhook_url,
 )
 from calibration import OUTCOME_STATUS_SCORES, compute_empirical_calibration
+from concurrency import run_heavy
 from db import get_db, get_session_factory
 from demo import client_ip, ip_key
 from models_db import (
@@ -58,6 +62,7 @@ from models_db import (
     Webhook,
 )
 from pdf_generator import generate_sanction_report
+import storage
 from uploads import save_upload
 from security import (
     rate_limiter,
@@ -529,152 +534,171 @@ def _complete_assessment_row(
     return formatted
 
 
-def _run_async_v1_worker(
-    *,
-    assessment_id: str,
-    session_dir: Path,
-    file_bundle: Dict[str, Any],
-    lat: Optional[float],
-    lon: Optional[float],
-    inventory_days: Optional[float],
-    receivable_days: Optional[float],
-    payable_days: Optional[float],
-    retain_media: bool,
-    job_id: Optional[str] = None,
-    consent_granted: bool = True,
-    consent_id: Optional[str] = None,
+_FILE_KEYS = ("bank_path", "bill_path", "receipt_path", "video_path")
+
+
+def _job_run_spec(file_bundle: Dict[str, Any], **params: Any) -> Dict[str, Any]:
+    """JSON-safe description of an assessment run; files are stored by name."""
+    return {
+        "images": [Path(p).name for p in file_bundle["image_paths"]],
+        "original_filenames": file_bundle["original_filenames"],
+        "files": {k: Path(file_bundle[k]).name for k in _FILE_KEYS if file_bundle[k]},
+        "params": params,
+    }
+
+
+def _job_dir(assessment_id: str) -> Path:
+    import api
+
+    return api.TEMP_UPLOADS_DIR / f"v1_{assessment_id}"
+
+
+def _discard_job_files(assessment_id: str) -> None:
+    shutil.rmtree(_job_dir(assessment_id), ignore_errors=True)
+    try:
+        storage.delete_job_files(assessment_id)
+    except Exception as exc:
+        logger.warning(f"[{assessment_id}] Could not delete stored uploads: {exc}")
+
+
+def _finish_without_result(
+    db: Session, assessment: Assessment, *, status_code: int, detail: Dict[str, Any], latency_ms: float
 ) -> None:
+    """Record a rejected (422) or permanently failed queued assessment and notify the tenant."""
+    rejected = status_code == 422
+    reasons = list(detail.get("reason_codes", []))
+    assessment.status = "completed" if rejected else "failed"
+    assessment.decision_status = "REJECTED_INVALID_EVIDENCE" if rejected else "FAILED"
+    assessment.reason_codes_json = reasons
+    assessment.error_detail = str(detail.get("message", ""))
+    assessment.completed_at = utcnow()
+    assessment.payload_json = {
+        "decision_status": assessment.decision_status,
+        "reason_codes": reasons,
+        "recommended_loan_amount": 0,
+        "monthly_revenue": 0,
+        "confidence_score": 0.0,
+        "trust_score": 0.0,
+    }
+    db.add(assessment)
+    db.commit()
+    record_usage_event(
+        db,
+        tenant_id=assessment.tenant_id,
+        api_key_id=assessment.api_key_id,
+        endpoint="/v1/assessments?async=true",
+        method="POST",
+        assessment_id=assessment.id,
+        status_code=status_code,
+        billable_units=0,
+        is_sandbox=assessment.is_sandbox,
+        latency_ms=latency_ms,
+    )
+    dispatch_webhooks(
+        db,
+        tenant_id=assessment.tenant_id,
+        event_name="assessment.rejected" if rejected else "assessment.failed",
+        payload=format_v1_assessment_payload(assessment),
+    )
+
+
+def _run_assessment_job(db: Session, job: AsyncJob) -> None:
+    """Handler for 'assessment_run' jobs. Raising means the queue retries it."""
     import api
 
     t0 = time.perf_counter()
-    SessionLocal = get_session_factory()
-    db = SessionLocal()
-    job_row: Optional[AsyncJob] = None
+    assessment = db.query(Assessment).filter(Assessment.id == job.resource_id).first()
+    if assessment is None or assessment.status in ("completed", "failed"):
+        _discard_job_files(job.resource_id)  # Already finished before a crash.
+        return
+
+    spec = (job.payload_json or {}).get("run") or {}
+    session_dir = _job_dir(assessment.id)
+    names = list(spec.get("images", [])) + list(spec.get("files", {}).values())
+    if not names or not storage.fetch_job_files(assessment.id, session_dir, names):
+        _finish_without_result(
+            db,
+            assessment,
+            status_code=410,
+            detail={"message": "Uploaded files expired before processing. Submit again."},
+            latency_ms=0.0,
+        )
+        _discard_job_files(assessment.id)
+        return
+
+    assessment.status = "processing"
+    db.add(assessment)
+    db.commit()
+
+    dup_capture: Dict[str, Any] = {}
+
+    def _db_dup_check(paths: List[str]) -> Dict[str, Any]:
+        res = audit_db_fingerprints(db, paths, tenant_id=assessment.tenant_id, is_sandbox=assessment.is_sandbox)
+        dup_capture.update(res)
+        return res
+
+    params = dict(spec.get("params", {}))
+    retain_media = bool(params.pop("retain_media", False))
+    files = spec.get("files", {})
     try:
-        assessment = db.query(Assessment).filter(Assessment.id == assessment_id).first()
-        if assessment is None:
-            return
-        assessment.status = "processing"
-        db.add(assessment)
-        if job_id:
-            job_row = db.query(AsyncJob).filter(AsyncJob.id == job_id).first()
-            if job_row is not None:
-                job_row.status = "running"
-                job_row.attempts = int(job_row.attempts or 0) + 1
-                job_row.updated_at = utcnow()
-                db.add(job_row)
-        db.commit()
-
-        dup_capture: Dict[str, Any] = {}
-
-        def _db_dup_check(paths: List[str]) -> Dict[str, Any]:
-            res = audit_db_fingerprints(
-                db, paths, tenant_id=assessment.tenant_id, is_sandbox=assessment.is_sandbox
-            )
-            dup_capture.update(res)
-            return res
-
         pred_resp, dup_audit = api.execute_underwriting_session(
             session_id=assessment.id,
             session_dir=session_dir,
-            image_paths=file_bundle["image_paths"],
-            original_filenames=file_bundle["original_filenames"],
-            bank_path=file_bundle["bank_path"],
-            bill_path=file_bundle["bill_path"],
-            receipt_path=file_bundle["receipt_path"],
-            video_path=file_bundle["video_path"],
-            lat=lat,
-            lon=lon,
-            inventory_days=inventory_days,
-            receivable_days=receivable_days,
-            payable_days=payable_days,
+            image_paths=[str(session_dir / n) for n in spec["images"]],
+            original_filenames=list(spec.get("original_filenames", [])),
             duplicate_auditor=_db_dup_check,
             retain_thumbnail=retain_media,
             calibration_db=db,
             calibration_tenant_id=assessment.tenant_id,
-            consent_granted=consent_granted,
-            consent_id=consent_id,
+            **{k: str(session_dir / files[k]) if k in files else None for k in _FILE_KEYS},
+            **params,
         )
-        latency_ms = (time.perf_counter() - t0) * 1000.0
+    except HTTPException as he:
+        if he.status_code >= 500:
+            raise RuntimeError(str(he.detail))
+        detail = he.detail if isinstance(he.detail, dict) else {"message": str(he.detail)}
+        _finish_without_result(
+            db, assessment, status_code=he.status_code, detail=detail,
+            latency_ms=(time.perf_counter() - t0) * 1000.0,
+        )
+    else:
         _complete_assessment_row(
             db,
             assessment=assessment,
             pred_dict=pred_resp.model_dump(),
             dup_audit=dup_audit or dup_capture,
             api_key_id=assessment.api_key_id,
-            latency_ms=latency_ms,
+            latency_ms=(time.perf_counter() - t0) * 1000.0,
             endpoint="/v1/assessments?async=true",
         )
-        if job_row is not None:
-            job_row.status = "completed"
-            job_row.updated_at = utcnow()
-            db.add(job_row)
-            db.commit()
-    except HTTPException as he:
-        latency_ms = (time.perf_counter() - t0) * 1000.0
-        detail = he.detail if isinstance(he.detail, dict) else {"message": str(he.detail)}
-        reasons = list(detail.get("reason_codes", []))
-        assessment = db.query(Assessment).filter(Assessment.id == assessment_id).first()
-        if assessment is not None:
-            assessment.status = "completed" if he.status_code == 422 else "failed"
-            assessment.decision_status = "REJECTED_INVALID_EVIDENCE" if he.status_code == 422 else "FAILED"
-            assessment.reason_codes_json = reasons
-            assessment.error_detail = str(detail.get("message", he.detail))
-            assessment.completed_at = utcnow()
-            assessment.payload_json = {
-                "decision_status": assessment.decision_status,
-                "reason_codes": reasons,
-                "recommended_loan_amount": 0,
-                "monthly_revenue": 0,
-                "confidence_score": 0.0,
-                "trust_score": 0.0,
-            }
-            db.add(assessment)
-            db.commit()
-            record_usage_event(
-                db,
-                tenant_id=assessment.tenant_id,
-                api_key_id=assessment.api_key_id,
-                endpoint="/v1/assessments?async=true",
-                method="POST",
-                assessment_id=assessment.id,
-                status_code=he.status_code,
-                billable_units=0,
-                is_sandbox=assessment.is_sandbox,
-                latency_ms=latency_ms,
-            )
-            ev_name = "assessment.rejected" if he.status_code == 422 else "assessment.failed"
-            dispatch_webhooks(
-                db,
-                tenant_id=assessment.tenant_id,
-                event_name=ev_name,
-                payload=format_v1_assessment_payload(assessment),
-            )
-        if job_row is not None:
-            job_row.status = "completed" if he.status_code == 422 else "failed"
-            job_row.last_error = str(detail.get("message", he.detail))
-            job_row.updated_at = utcnow()
-            db.add(job_row)
-            db.commit()
-    except Exception as exc:
-        logger.exception(f"[{assessment_id}] Async v1 assessment failed: {exc}")
-        assessment = db.query(Assessment).filter(Assessment.id == assessment_id).first()
-        if assessment is not None:
-            assessment.status = "failed"
-            assessment.decision_status = "FAILED"
-            assessment.error_detail = str(exc)
-            assessment.completed_at = utcnow()
-            db.add(assessment)
-            db.commit()
-        if job_row is not None:
-            job_row.status = "failed"
-            job_row.last_error = str(exc)
-            job_row.updated_at = utcnow()
-            db.add(job_row)
-            db.commit()
+    _discard_job_files(assessment.id)
+
+
+def _abandon_assessment_job(db: Session, job: AsyncJob) -> None:
+    assessment = db.query(Assessment).filter(Assessment.id == job.resource_id).first()
+    if assessment is not None and assessment.status not in ("completed", "failed"):
+        _finish_without_result(
+            db,
+            assessment,
+            status_code=500,
+            detail={"message": "Processing failed repeatedly. Submit again."},
+            latency_ms=0.0,
+        )
+    _discard_job_files(job.resource_id)
+
+
+register_job_handler("assessment_run", _run_assessment_job, _abandon_assessment_job)
+
+
+def _run_job_inline(job_id: str) -> None:
+    """Run a job in this process (ASSESSMENT_QUEUE=inline, the default)."""
+    db = get_session_factory()()
+    try:
+        job = claim_job(db, job_id)
+        if job is not None:
+            run_claimed_job(db, job)
     finally:
         db.close()
-        shutil.rmtree(session_dir, ignore_errors=True)
 
 
 # ── Versioned B2B Assessment Endpoints ────────────────────────────────────────
@@ -783,12 +807,29 @@ async def create_v1_assessment(
         )
 
     if async_mode:
+        queued_for_worker = os.getenv("ASSESSMENT_QUEUE", "inline").lower() == "worker"
+        if queued_for_worker:
+            storage.publish_job_files(assessment.id, session_dir)
         job_row = enqueue_async_job(
             db,
             job_type="assessment_run",
             tenant_id=auth.tenant.id,
             resource_id=assessment.id,
-            payload={"assessment_id": assessment.id, "external_ref_id": external_ref_id},
+            payload={
+                "assessment_id": assessment.id,
+                "external_ref_id": external_ref_id,
+                "run": _job_run_spec(
+                    file_bundle,
+                    lat=lat,
+                    lon=lon,
+                    inventory_days=inventory_days,
+                    receivable_days=receivable_days,
+                    payable_days=payable_days,
+                    retain_media=retain_media,
+                    consent_granted=bool(consent_granted),
+                    consent_id=effective_consent_id,
+                ),
+            },
         )
         record_audit_log(
             db,
@@ -800,21 +841,8 @@ async def create_v1_assessment(
             resource_id=assessment.id,
             details={"external_ref_id": external_ref_id, "is_sandbox": auth.is_sandbox, "job_id": job_row.id},
         )
-        background_tasks.add_task(
-            _run_async_v1_worker,
-            assessment_id=assessment.id,
-            session_dir=session_dir,
-            file_bundle=file_bundle,
-            lat=lat,
-            lon=lon,
-            inventory_days=inventory_days,
-            receivable_days=receivable_days,
-            payable_days=payable_days,
-            retain_media=retain_media,
-            job_id=job_row.id,
-            consent_granted=bool(consent_granted),
-            consent_id=effective_consent_id,
-        )
+        if not queued_for_worker:
+            background_tasks.add_task(_run_job_inline, job_row.id)
         return JSONResponse(
             status_code=202,
             content={
@@ -842,7 +870,8 @@ async def create_v1_assessment(
             dup_capture.update(res)
             return res
 
-        pred_resp, dup_audit = api.execute_underwriting_session(
+        pred_resp, dup_audit = await run_heavy(
+            api.execute_underwriting_session,
             session_id=assessment.id,
             session_dir=session_dir,
             image_paths=file_bundle["image_paths"],
@@ -1005,8 +1034,7 @@ def get_v1_assessment_pdf(
     if row.status in ("queued", "processing"):
         raise HTTPException(409, {"error": "ASSESSMENT_NOT_READY", "status": row.status})
 
-    thumb_path = api.REPORT_THUMBS_DIR / f"{row.id}.jpg"
-    storefront_img = str(thumb_path) if thumb_path.exists() else None
+    storefront_img = storage.fetch_thumbnail(api.REPORT_THUMBS_DIR, row.id)
     payload = dict(row.payload_json or {})
     payload.setdefault("session_id", row.id)
     pdf_buf = generate_sanction_report(payload, storefront_image_path=storefront_img)

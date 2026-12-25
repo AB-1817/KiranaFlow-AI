@@ -45,9 +45,7 @@ def _wait_http(url: str, proc: subprocess.Popen, timeout: float = 30.0) -> None:
         except Exception as e:
             last_err = e
         time.sleep(0.4)
-    out = ""
-    if proc.poll() is not None and proc.stdout:
-        out = proc.stdout.read().decode("utf-8", errors="ignore")
+    out = f"process exited with {proc.poll()}" if proc.poll() is not None else ""
     raise RuntimeError(f"Service at {url} did not become ready in {timeout}s (last={last_err}) {out}")
 
 
@@ -69,7 +67,7 @@ def test_phase4_full_b2b_portal_e2e_browser(tmp_path: Path):
         [sys.executable, "-m", "uvicorn", "api:app", "--host", "127.0.0.1", "--port", "8000"],
         cwd=str(BACKEND_DIR),
         env=env_be,
-        stdout=subprocess.PIPE,
+        stdout=open(tmp_path / "backend.log", "wb"),
         stderr=subprocess.STDOUT,
     )
     next_bin = FRONTEND_DIR / "node_modules" / "next" / "dist" / "bin" / "next"
@@ -77,7 +75,7 @@ def test_phase4_full_b2b_portal_e2e_browser(tmp_path: Path):
         ["node", str(next_bin), "start", "-H", "127.0.0.1", "-p", str(fe_port)],
         cwd=str(FRONTEND_DIR),
         env=os.environ.copy(),
-        stdout=subprocess.PIPE,
+        stdout=open(tmp_path / "frontend.log", "wb"),
         stderr=subprocess.STDOUT,
     )
 

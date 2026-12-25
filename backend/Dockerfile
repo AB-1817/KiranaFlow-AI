@@ -28,6 +28,15 @@ RUN pip install --upgrade pip && pip install -r requirements.lock
 
 COPY . .
 
+# The SigLIP encoder is too large for git. It is fetched at build time and checksum-verified.
+# Without it, production refuses assessments (see /health/ready).
+ARG SIGLIP_MODEL_URL=""
+ARG SIGLIP_MODEL_SHA256=""
+RUN if [ -n "$SIGLIP_MODEL_URL" ]; then \
+        curl -fsSL "$SIGLIP_MODEL_URL" -o models/siglip_vision.onnx \
+        && echo "$SIGLIP_MODEL_SHA256  models/siglip_vision.onnx" | sha256sum -c - ; \
+    fi
+
 RUN mkdir -p /app/data /app/temp_uploads /app/temp_uploads/_report_thumbs /app/.osm_cache /app/.ultralytics_cache \
     && chown -R kiranaflow:kiranaflow /app /home/kiranaflow
 
