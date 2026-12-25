@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import uvicorn
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from PIL import Image
@@ -29,8 +29,10 @@ from sqlalchemy import text
 from assessment_service import process_pending_jobs, purge_expired_media_artifacts
 from calibration import apply_dynamic_confidence_calibration
 from db import get_engine, get_session_factory, init_db
+from demo import demo_rate_limit, load_demo_result, purge_expired_demo_results, save_demo_result
 from privacy import blur_faces_in_pil_image
 from routers_v1 import router as v1_router
+from uploads import RequestSizeLimitMiddleware, save_upload
 
 try:
     from bank_parser import PDFPLUMBER_AVAILABLE, parse_bank_statement_pdf
@@ -139,6 +141,7 @@ async def lifespan(_app: FastAPI):
     try:
         sess = get_session_factory()()
         try:
+            purge_expired_demo_results(sess)
             job_stats = process_pending_jobs(sess, max_jobs=10)
             if job_stats["processed"] > 0:
                 logger.info(f"Recovered startup async jobs: {job_stats}")
@@ -162,10 +165,19 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+_DEFAULT_CORS_ORIGINS = "http://localhost:3000,http://127.0.0.1:3000"
+CORS_ALLOWED_ORIGINS = [
+    origin.strip().rstrip("/")
+    for origin in (os.getenv("CORS_ALLOWED_ORIGINS") or _DEFAULT_CORS_ORIGINS).split(",")
+    if origin.strip()
+]
+
+app.add_middleware(RequestSizeLimitMiddleware)
+# Credentials travel in headers, never cookies, so credentialed CORS is not needed.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=CORS_ALLOWED_ORIGINS,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -365,14 +377,6 @@ async def health_ready():
 
 
 # ── Utility functions ─────────────────────────────────────────────────────────
-
-def _save_upload(upload: UploadFile, dest: Path) -> Path:
-    """Save an UploadFile to disk synchronously and return the path."""
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    with dest.open("wb") as f:
-        shutil.copyfileobj(upload.file, f)
-    return dest
-
 
 def _save_report_thumbnail(src_image_path: str, session_id: str) -> int:
     """Save a PII-blurred storefront thumbnail for /generate_report and purge stale thumbnails."""
@@ -771,18 +775,30 @@ def _process_supplier_bill(image_path: str) -> Dict[str, Any]:
 
 # ── API Endpoints ─────────────────────────────────────────────────────────────
 
+class ReportRequest(BaseModel):
+    """Only the session id is accepted; report figures come from the server's copy."""
+
+    session_id: str = Field(..., pattern="^[a-f0-9]{32}$")
+
+
 @app.post("/generate_report")
-async def generate_report(data: PredictionResponse):
-    """Generate a factual PDF report from the prediction response."""
+def generate_report(body: ReportRequest):
+    """Generate a PDF from the stored demo result."""
+    stored = load_demo_result(body.session_id)
+    if stored is None:
+        raise HTTPException(
+            status_code=404,
+            detail={"error": "REPORT_NOT_FOUND", "message": "Demo result expired or unknown. Run the assessment again."},
+        )
     try:
         from pdf_generator import generate_sanction_report
-        storefront_image_path = None
-        if data.session_id and re.fullmatch(r"[a-f0-9]{32}", data.session_id):
-            thumb_path = REPORT_THUMBS_DIR / f"{data.session_id}.jpg"
-            if thumb_path.exists():
-                storefront_image_path = str(thumb_path)
 
-        pdf_buffer = generate_sanction_report(data.model_dump(), storefront_image_path=storefront_image_path)
+        thumb_path = REPORT_THUMBS_DIR / f"{body.session_id}.jpg"
+        pdf_buffer = generate_sanction_report(
+            stored,
+            storefront_image_path=str(thumb_path) if thumb_path.exists() else None,
+            demo=True,
+        )
         return StreamingResponse(
             pdf_buffer,
             media_type="application/pdf",
@@ -790,7 +806,7 @@ async def generate_report(data: PredictionResponse):
         )
     except Exception as e:
         logger.error(f"PDF generation failed: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to generate PDF: {str(e)}")
+        raise HTTPException(status_code=500, detail="Failed to generate PDF.")
 
 
 def execute_underwriting_session(
@@ -1228,7 +1244,7 @@ def execute_underwriting_session(
     return resp, dup_audit
 
 
-@app.post("/predict", response_model=PredictionResponse)
+@app.post("/predict", response_model=PredictionResponse, dependencies=[Depends(demo_rate_limit)])
 async def predict(
     store_photos: List[UploadFile] = File(..., description="3–5 store interior images (JPG/PNG)"),
     bank_statement: Optional[UploadFile] = File(None, description="Bank statement PDF (Optional)"),
@@ -1292,31 +1308,31 @@ async def predict(
             orig = photo.filename or f"store_{i}.jpg"
             ext = Path(orig).suffix or ".jpg"
             dest = session_dir / f"store_{i}{ext}"
-            _save_upload(photo, dest)
+            save_upload(photo, dest)
             image_paths.append(str(dest))
             original_filenames.append(orig)
 
         if bank_statement is not None:
             bank_dest = session_dir / "bank_statement.pdf"
-            _save_upload(bank_statement, bank_dest)
+            save_upload(bank_statement, bank_dest)
             bank_path = str(bank_dest)
 
         if supplier_bill is not None:
             ext = Path(supplier_bill.filename or "bill.jpg").suffix or ".jpg"
             bill_dest = session_dir / f"supplier_bill{ext}"
-            _save_upload(supplier_bill, bill_dest)
+            save_upload(supplier_bill, bill_dest)
             bill_path = str(bill_dest)
 
         if payment_receipt is not None:
             rec_ext = Path(payment_receipt.filename or "receipt.jpg").suffix or ".jpg"
             rec_dest = session_dir / f"payment_receipt{rec_ext}"
-            _save_upload(payment_receipt, rec_dest)
+            save_upload(payment_receipt, rec_dest)
             receipt_path = str(rec_dest)
 
         if shop_video is not None:
             vid_ext = Path(shop_video.filename or "video.mp4").suffix or ".mp4"
             vid_dest = session_dir / f"shop_video{vid_ext}"
-            _save_upload(shop_video, vid_dest)
+            save_upload(shop_video, vid_dest)
             video_path = str(vid_dest)
 
         cal_db = None
@@ -1352,6 +1368,7 @@ async def predict(
                 consent_granted=consent_granted,
                 consent_id=consent_id,
             )
+            save_demo_result(session_id, resp.model_dump(mode="json"))
             return resp
         finally:
             if cal_db is not None:
@@ -1364,7 +1381,7 @@ async def predict(
         raise
     except Exception as e:
         logger.exception(f"[{session_id}] Unhandled error in /predict: {e}")
-        raise HTTPException(status_code=500, detail=f"Underwriting pipeline error: {str(e)}")
+        raise HTTPException(status_code=500, detail="Underwriting pipeline error.")
     finally:
         try:
             shutil.rmtree(session_dir, ignore_errors=True)
@@ -1374,7 +1391,7 @@ async def predict(
 
 # ── Standalone utility endpoints ──────────────────────────────────────────────
 
-@app.post("/vision/analyze")
+@app.post("/vision/analyze", dependencies=[Depends(demo_rate_limit)])
 async def analyze_single_image(file: UploadFile = File(...)):
     """Standalone YOLO + Stage-1 gatekeeper endpoint for a single image."""
     if not file.content_type or not file.content_type.startswith("image/"):
@@ -1386,7 +1403,7 @@ async def analyze_single_image(file: UploadFile = File(...)):
     try:
         ext = Path(file.filename or "img.jpg").suffix or ".jpg"
         img_path = session_dir / f"image{ext}"
-        _save_upload(file, img_path)
+        save_upload(file, img_path)
 
         integrity = precheck_batch_integrity([str(img_path)])
         if not integrity["passed"]:
@@ -1410,7 +1427,7 @@ async def analyze_single_image(file: UploadFile = File(...)):
         shutil.rmtree(session_dir, ignore_errors=True)
 
 
-@app.post("/bank/parse")
+@app.post("/bank/parse", dependencies=[Depends(demo_rate_limit)])
 async def parse_bank_statement(file: UploadFile = File(...)):
     """Standalone bank statement parsing endpoint."""
     if not file.content_type or "pdf" not in file.content_type.lower():
@@ -1421,7 +1438,7 @@ async def parse_bank_statement(file: UploadFile = File(...)):
 
     try:
         dest = session_dir / "statement.pdf"
-        _save_upload(file, dest)
+        save_upload(file, dest)
         result = _process_bank_statement(str(dest))
         return {"status": "success", "data": result}
     finally:

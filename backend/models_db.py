@@ -219,6 +219,15 @@ class DecisionApprovalRequest(Base):
     reviewed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
+class DemoResult(Base):
+    __tablename__ = "demo_results"
+    __table_args__ = (Index("ix_demo_results_expires_at", "expires_at"),)
+
+    session_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    payload_json: Mapped[Dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
 class RateLimitEvent(Base):
     __tablename__ = "rate_limit_events"
     __table_args__ = (

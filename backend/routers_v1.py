@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from fastapi import (
+    Request,
     APIRouter,
     BackgroundTasks,
     Depends,
@@ -43,6 +44,7 @@ from assessment_service import (
 )
 from calibration import OUTCOME_STATUS_SCORES, compute_empirical_calibration
 from db import get_db, get_session_factory
+from demo import client_ip, ip_key
 from models_db import (
     ApiKey,
     Assessment,
@@ -56,7 +58,9 @@ from models_db import (
     Webhook,
 )
 from pdf_generator import generate_sanction_report
+from uploads import save_upload
 from security import (
+    rate_limiter,
     DEFAULT_BROKER_SCOPES,
     ROLE_SCOPES,
     VALID_OPERATOR_ROLES,
@@ -160,12 +164,6 @@ def _apply_headers(response: Response, auth: AuthContext) -> None:
         response.headers[k] = v
 
 
-def _save_upload_file(upload: UploadFile, dest: Path) -> None:
-    upload.file.seek(0)
-    with open(dest, "wb") as out:
-        shutil.copyfileobj(upload.file, out)
-
-
 def _validate_upload_files(
     store_photos: List[UploadFile],
     bank_statement: Optional[UploadFile],
@@ -221,29 +219,29 @@ def _store_batch_files(
         orig = photo.filename or f"store_{i}.jpg"
         ext = Path(orig).suffix or ".jpg"
         dest = session_dir / f"store_{i}{ext}"
-        _save_upload_file(photo, dest)
+        save_upload(photo, dest)
         image_paths.append(str(dest))
         original_filenames.append(orig)
 
     bank_path = bill_path = receipt_path = video_path = None
     if bank_statement is not None:
         p = session_dir / "bank_statement.pdf"
-        _save_upload_file(bank_statement, p)
+        save_upload(bank_statement, p)
         bank_path = str(p)
     if supplier_bill is not None:
         ext = Path(supplier_bill.filename or "bill.jpg").suffix or ".jpg"
         p = session_dir / f"supplier_bill{ext}"
-        _save_upload_file(supplier_bill, p)
+        save_upload(supplier_bill, p)
         bill_path = str(p)
     if payment_receipt is not None:
         ext = Path(payment_receipt.filename or "receipt.jpg").suffix or ".jpg"
         p = session_dir / f"payment_receipt{ext}"
-        _save_upload_file(payment_receipt, p)
+        save_upload(payment_receipt, p)
         receipt_path = str(p)
     if shop_video is not None:
         ext = Path(shop_video.filename or "video.mp4").suffix or ".mp4"
         p = session_dir / f"shop_video{ext}"
-        _save_upload_file(shop_video, p)
+        save_upload(shop_video, p)
         video_path = str(p)
 
     return {
@@ -741,14 +739,18 @@ async def create_v1_assessment(
     assessment_id = f"kf_asm_{uuid.uuid4().hex[:16]}"
     request_id = f"req_{uuid.uuid4().hex[:12]}"
     session_dir = api.TEMP_UPLOADS_DIR / f"v1_{assessment_id}"
-    file_bundle = _store_batch_files(
-        session_dir=session_dir,
-        store_photos=store_photos,
-        bank_statement=bank_statement,
-        supplier_bill=supplier_bill,
-        payment_receipt=payment_receipt,
-        shop_video=shop_video,
-    )
+    try:
+        file_bundle = _store_batch_files(
+            session_dir=session_dir,
+            store_photos=store_photos,
+            bank_statement=bank_statement,
+            supplier_bill=supplier_bill,
+            payment_receipt=payment_receipt,
+            shop_video=shop_video,
+        )
+    except HTTPException:
+        shutil.rmtree(session_dir, ignore_errors=True)
+        raise
 
     effective_consent_id = (consent_id or "").strip() or (f"dpdp_{uuid.uuid4().hex[:12]}" if consent_granted else None)
     assessment = Assessment(
@@ -1018,49 +1020,6 @@ def get_v1_assessment_pdf(
     )
 
 
-@router.post("/assessments/{assessment_id}/override")
-def override_v1_assessment(
-    assessment_id: str,
-    body: OverrideDecisionRequest,
-    response: Response,
-    auth: AuthContext = Depends(require_scopes("admin")),
-    db: Session = Depends(get_db),
-):
-    _apply_headers(response, auth)
-    row = (
-        db.query(Assessment)
-        .filter(Assessment.id == assessment_id, Assessment.tenant_id == auth.tenant.id)
-        .first()
-    )
-    if row is None:
-        raise HTTPException(404, {"error": "ASSESSMENT_NOT_FOUND", "assessment_id": assessment_id})
-
-    prev_status = row.decision_status
-    payload = dict(row.payload_json or {})
-    payload["decision_status"] = body.decision_status
-    if body.decision_status == "REJECTED_FRAUD":
-        payload["recommended_loan_amount"] = 0
-        payload["safe_loan_band"] = "INELIGIBLE"
-        row.recommended_loan_amount = 0
-
-    row.decision_status = body.decision_status
-    row.payload_json = payload
-    db.add(row)
-    db.commit()
-
-    record_audit_log(
-        db,
-        tenant_id=auth.tenant.id,
-        actor_type=auth.actor_type,
-        actor_id=auth.actor_id,
-        action="assessment.override",
-        resource_type="assessment",
-        resource_id=row.id,
-        details={"previous_status": prev_status, "new_status": body.decision_status, "notes": body.notes},
-    )
-    return format_v1_assessment_payload(row)
-
-
 @router.delete("/assessments/{assessment_id}/media")
 def delete_v1_assessment_media(
     assessment_id: str,
@@ -1116,6 +1075,14 @@ def create_operator_user(
         t = db.query(Tenant).filter(Tenant.id == target_tenant_id).first()
         if t is None:
             raise HTTPException(404, {"error": "TENANT_NOT_FOUND", "tenant_id": target_tenant_id})
+
+    # Otherwise an API key could create an approver, log in as them and approve its own proposal.
+    is_api_key = auth.operator_user is None and not auth.is_admin_token
+    if is_api_key and "overrides:approve" in ROLE_SCOPES.get(body.role, frozenset()):
+        raise HTTPException(
+            403,
+            {"error": "OPERATOR_LOGIN_REQUIRED", "message": "API keys cannot create operators who can approve."},
+        )
 
     if db.query(OperatorUser).filter(OperatorUser.email == email_clean).first() is not None:
         raise HTTPException(409, {"error": "EMAIL_EXISTS", "message": "Operator email already registered."})
@@ -1189,13 +1156,32 @@ def list_operator_users(
 @router.post("/auth/login")
 def login_operator(
     body: LoginRequest,
+    request: Request,
     db: Session = Depends(get_db),
 ):
     email_clean = body.email.strip().lower()
+    email_bucket = ip_key("login-email", email_clean)
+    max_attempts = int(os.getenv("LOGIN_MAX_ATTEMPTS", "5") or 5)
+    for bucket, limit in (
+        (ip_key("login-ip", client_ip(request)), max_attempts * 4),
+        (email_bucket, max_attempts),
+    ):
+        allowed, _, retry_after = rate_limiter.check_and_record(bucket, limit, db=db, window_seconds=900)
+        if not allowed:
+            raise HTTPException(
+                status_code=429,
+                detail={
+                    "error": "TOO_MANY_LOGIN_ATTEMPTS",
+                    "message": "Too many login attempts. Try again later.",
+                    "retry_after_seconds": retry_after,
+                },
+                headers={"Retry-After": str(retry_after)},
+            )
     user = db.query(OperatorUser).filter(OperatorUser.email == email_clean).first()
     if user is None or not user.is_active or not verify_password(body.password, user.password_hash):
         raise HTTPException(401, {"error": "INVALID_CREDENTIALS", "message": "Invalid email or password."})
 
+    rate_limiter.clear(email_bucket, db=db)
     user.last_login_at = utcnow()
     db.add(user)
     db.commit()
@@ -1356,6 +1342,14 @@ def review_v1_override_request(
     db: Session = Depends(get_db),
 ):
     """Checker step: approve or reject a Maker override proposal (enforces Maker != Checker)."""
+    if auth.operator_user is None:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "error": "OPERATOR_LOGIN_REQUIRED",
+                "message": "Only a logged-in operator can approve or reject an override. API keys cannot.",
+            },
+        )
     req_row = (
         db.query(DecisionApprovalRequest)
         .filter(

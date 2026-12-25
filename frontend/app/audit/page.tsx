@@ -11,7 +11,6 @@ import {
 import {
   getV1AuditLogs,
   listV1OverrideRequests,
-  overrideV1Assessment,
   proposeV1Override,
   reviewV1OverrideRequest,
 } from '@/lib/api'
@@ -83,21 +82,8 @@ export default function AuditPage() {
     refreshLogs(token).finally(() => setMounted(true))
   }, [])
 
-  const handleOverride = async (e: React.FormEvent) => {
+  const handleProposeMaker = async (e: React.FormEvent) => {
     e.preventDefault()
-    setOverrideMsg(null)
-    if (!apiKey || !overrideId.trim() || overrideNotes.trim().length < 3) return
-    try {
-      await overrideV1Assessment(apiKey, overrideId.trim(), overrideStatus, overrideNotes.trim())
-      setOverrideMsg(`Updated ${overrideId.trim()} -> ${overrideStatus}`)
-      setOverrideNotes('')
-      await refreshLogs(apiKey)
-    } catch (err: any) {
-      setOverrideMsg(`Override failed: ${err.message}`)
-    }
-  }
-
-  const handleProposeMaker = async () => {
     setOverrideMsg(null)
     if (!apiKey || !overrideId.trim() || overrideNotes.trim().length < 3) return
     try {
@@ -174,8 +160,8 @@ export default function AuditPage() {
 
             {dataSource === 'database' && (
               <>
-                <form onSubmit={handleOverride} className="card p-4 space-y-2.5">
-                  <p className="label">Underwriter Override / Maker Proposal</p>
+                <form onSubmit={handleProposeMaker} className="card p-4 space-y-2.5">
+                  <p className="label">Propose a Decision Override</p>
                   <input
                     type="text"
                     placeholder="kf_asm_..."
@@ -199,12 +185,10 @@ export default function AuditPage() {
                     onChange={e => setOverrideNotes(e.target.value)}
                     className="input text-xs py-2"
                   />
-                  <button type="button" onClick={handleProposeMaker} className="btn-secondary w-full justify-center text-xs py-2">
-                    Propose Maker Override (Dual Approval)
-                  </button>
                   <button type="submit" className="btn-primary w-full justify-center text-xs py-2">
-                    Direct Admin Override
+                    Propose Override
                   </button>
+                  <p className="text-[11px] text-slate-500">A different logged-in operator must approve it.</p>
                   {overrideMsg && <p className="text-[11px] text-teal-400 mono">{overrideMsg}</p>}
                 </form>
 

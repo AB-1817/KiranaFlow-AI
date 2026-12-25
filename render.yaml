@@ -25,6 +25,12 @@ services:
         generateValue: true
       - key: DPDP_MEDIA_TTL_SECONDS
         value: "3600"
+      # Comma-separated frontend addresses, e.g. https://kiranaflow.vercel.app
+      - key: CORS_ALLOWED_ORIGINS
+        sync: false
+      # Render's proxy adds the client address to X-Forwarded-For.
+      - key: TRUSTED_PROXY_HOPS
+        value: "1"
 
   - type: web
     name: kiranaflow-web

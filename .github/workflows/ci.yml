@@ -28,6 +28,7 @@ jobs:
           - phase5_onnx_deploy
           - phase6_calibration_pilot
           - phase7_enterprise_hardening
+          - security_controls
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

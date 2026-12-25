@@ -158,7 +158,8 @@ export async function downloadReport(predictionData: PredictionResponse, apiKey?
     response = await fetch(`${API_BASE_URL}/generate_report`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(predictionData),
+      // Only the id is sent: the server prints its own copy of the result.
+      body: JSON.stringify({ session_id: predictionData.session_id }),
     })
   }
 
@@ -323,21 +324,6 @@ export async function deleteWebhook(apiKey: string, webhookId: string): Promise<
     headers: buildCredentialHeaders(apiKey),
   })
   if (!res.ok) throw await parseErrorResponse(res)
-}
-
-export async function overrideV1Assessment(
-  apiKeyOrJwt: string,
-  assessmentId: string,
-  decisionStatus: 'AUTO_APPROVE' | 'MANUAL_REVIEW' | 'REJECTED_FRAUD',
-  notes: string
-): Promise<any> {
-  const res = await fetch(`${API_BASE_URL}/v1/assessments/${encodeURIComponent(assessmentId)}/override`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...buildCredentialHeaders(apiKeyOrJwt) },
-    body: JSON.stringify({ decision_status: decisionStatus, notes }),
-  })
-  if (!res.ok) throw await parseErrorResponse(res)
-  return res.json()
 }
 
 export async function loginOperator(

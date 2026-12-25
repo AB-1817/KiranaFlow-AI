@@ -525,7 +525,7 @@ def test_single_health_and_honest_pdf_generation(tmp_path: Path, monkeypatch: py
     # Thumbnail preserved safely even after raw temp upload cleanup
     assert (api.REPORT_THUMBS_DIR / f"{pred_json['session_id']}.jpg").exists()
 
-    pdf_resp = client.post("/generate_report", json=pred_json)
+    pdf_resp = client.post("/generate_report", json={"session_id": pred_json["session_id"]})
     assert pdf_resp.status_code == 200
     assert pdf_resp.headers["content-type"] == "application/pdf"
     assert pdf_resp.content.startswith(b"%PDF-")

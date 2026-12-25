@@ -239,8 +239,11 @@ def verify_webhook_signature(
     return hmac.compare_digest(expected_sig, parts["v1"])
 
 
+MAX_RATE_WINDOW_SECONDS = 3600
+
+
 class SlidingWindowRateLimiter:
-    """Thread-safe 60-second sliding-window rate limiter (DB-backed for multi-worker scale, memory fallback)."""
+    """Thread-safe sliding-window rate limiter (DB-backed for multi-worker scale, memory fallback)."""
 
     def __init__(self, clock: Callable[[], float] = time.time):
         self._lock = threading.Lock()
@@ -248,18 +251,20 @@ class SlidingWindowRateLimiter:
         self._clock = clock
 
     def check_and_record(
-        self, key_id: str, limit_rpm: int, db: Optional[Session] = None
+        self, key_id: str, limit_rpm: int, db: Optional[Session] = None, window_seconds: int = 60
     ) -> Tuple[bool, int, int]:
         """Return (allowed, remaining, retry_after_seconds)."""
         limit = max(int(limit_rpm), 1)
         now = float(self._clock())
-        cutoff = now - 60.0
+        window = float(window_seconds)
+        cutoff = now - window
 
         if db is not None and os.getenv("RATE_LIMIT_BACKEND", "db").lower() != "memory":
             try:
-                db.query(RateLimitEvent).filter(RateLimitEvent.created_epoch <= cutoff).delete(
-                    synchronize_session=False
-                )
+                # Windows differ per bucket, so only purge events older than the longest one.
+                db.query(RateLimitEvent).filter(
+                    RateLimitEvent.created_epoch <= now - MAX_RATE_WINDOW_SECONDS
+                ).delete(synchronize_session=False)
                 recent_rows = (
                     db.query(RateLimitEvent.created_epoch)
                     .filter(RateLimitEvent.key_id == key_id, RateLimitEvent.created_epoch > cutoff)
@@ -268,7 +273,7 @@ class SlidingWindowRateLimiter:
                 )
                 if len(recent_rows) >= limit:
                     oldest = float(recent_rows[0][0])
-                    retry_after = max(1, int(math.ceil(60.0 - (now - oldest))))
+                    retry_after = max(1, int(math.ceil(window - (now - oldest))))
                     db.commit()
                     return False, 0, retry_after
 
@@ -285,12 +290,20 @@ class SlidingWindowRateLimiter:
                 q.popleft()
 
             if len(q) >= limit:
-                retry_after = max(1, int(math.ceil(60.0 - (now - q[0]))))
+                retry_after = max(1, int(math.ceil(window - (now - q[0]))))
                 return False, 0, retry_after
 
             q.append(now)
             remaining = max(0, limit - len(q))
             return True, remaining, 0
+
+    def clear(self, key_id: str, db: Optional[Session] = None) -> None:
+        """Forget one bucket, e.g. after a successful login."""
+        with self._lock:
+            self._buckets.pop(key_id, None)
+        if db is not None:
+            db.query(RateLimitEvent).filter(RateLimitEvent.key_id == key_id).delete(synchronize_session=False)
+            db.commit()
 
     def reset(self, db: Optional[Session] = None) -> None:
         with self._lock:

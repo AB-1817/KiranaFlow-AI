@@ -63,6 +63,7 @@ def test_phase4_full_b2b_portal_e2e_browser(tmp_path: Path):
     env_be = os.environ.copy()
     env_be["DATABASE_URL"] = f"sqlite:///{db_file.as_posix()}"
     env_be["PYTHONUNBUFFERED"] = "1"
+    env_be["CORS_ALLOWED_ORIGINS"] = f"http://127.0.0.1:{fe_port}"
 
     be_proc = subprocess.Popen(
         [sys.executable, "-m", "uvicorn", "api:app", "--host", "127.0.0.1", "--port", "8000"],
