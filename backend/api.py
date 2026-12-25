@@ -58,7 +58,7 @@ from underwriting.deps import (
 )
 from underwriting.pipeline import _process_bank_statement, execute_underwriting_session
 from underwriting.schemas import PredictionResponse
-from uploads import RequestSizeLimitMiddleware, save_upload
+from uploads import RequestSizeLimitMiddleware, check_upload_batch, save_upload
 from v1 import router as v1_router
 from vision import (
     YOLO_AVAILABLE,
@@ -278,39 +278,10 @@ async def predict(
     store_category: str = Form("Balanced", description="Store category; sets the margin assumption"),
 ):
     """Main underwriting endpoint with Stage-1 gatekeeper and hard fraud vetos."""
-    if len(store_photos) < 3:
-        raise HTTPException(status_code=400, detail=f"Minimum 3 store photos required. Got {len(store_photos)}.")
-    if len(store_photos) > 5:
-        raise HTTPException(status_code=400, detail=f"Maximum 5 store photos allowed. Got {len(store_photos)}.")
     if store_category not in STORE_CATEGORIES:
         raise HTTPException(400, f"store_category must be one of: {', '.join(STORE_CATEGORIES)}.")
 
-    def _is_pdf(upload: UploadFile) -> bool:
-        ct = (upload.content_type or "").lower()
-        fn = (upload.filename or "").lower()
-        return "pdf" in ct or fn.endswith(".pdf")
-
-    def _is_image(upload: UploadFile) -> bool:
-        ct = (upload.content_type or "").lower()
-        fn = (upload.filename or "").lower()
-        return any(x in ct for x in ["jpeg", "jpg", "png"]) or fn.endswith((".jpg", ".jpeg", ".png"))
-
-    def _is_video(upload: UploadFile) -> bool:
-        ct = (upload.content_type or "").lower()
-        fn = (upload.filename or "").lower()
-        return ct.startswith("video/") or fn.endswith((".mp4", ".mov", ".avi", ".mkv"))
-
-    if bank_statement is not None and not _is_pdf(bank_statement):
-        raise HTTPException(400, "bank_statement must be a PDF file.")
-    if supplier_bill is not None and not _is_image(supplier_bill):
-        raise HTTPException(400, "supplier_bill must be a JPG or PNG image.")
-    if payment_receipt is not None and not _is_image(payment_receipt):
-        raise HTTPException(400, "payment_receipt must be a JPG or PNG image.")
-    if shop_video is not None and not _is_video(shop_video):
-        raise HTTPException(400, "shop_video must be MP4, MOV, AVI, or MKV.")
-    for i, photo in enumerate(store_photos):
-        if not _is_image(photo):
-            raise HTTPException(400, f"store_photos[{i}] must be JPG or PNG.")
+    check_upload_batch(store_photos, bank_statement, supplier_bill, payment_receipt, shop_video)
 
     session_id = uuid.uuid4().hex
     session_dir = paths.TEMP_UPLOADS_DIR / session_id

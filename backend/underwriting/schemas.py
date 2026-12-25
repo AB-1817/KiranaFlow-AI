@@ -29,7 +29,6 @@ class VisionFeatures(BaseModel):
     sku_diversity_proxy: int
     refill_signal_proxy: str
     images_analyzed: int
-    demo_mode: bool = False
     calibration_note: str = "uncalibrated_unit_proxy_120_inr"
     category_value_breakdown: Dict[str, Any] = Field(default_factory=dict)
     per_image: List[PerImageResult]

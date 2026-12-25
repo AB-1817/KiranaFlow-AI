@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from 'react'
 import Link from 'next/link'
+import LoadError from '@/components/LoadError'
 import {
   clearStore,
   loadAssessments,
@@ -44,6 +45,7 @@ export default function DashboardPage() {
   const [usage, setUsage] = useState<UsageMetricsResponse | null>(null)
   const [dataSource, setDataSource] = useState<'database' | 'session'>('session')
   const [mounted, setMounted] = useState(false)
+  const [loadError, setLoadError] = useState<string | null>(null)
 
   useEffect(() => {
     let active = true
@@ -61,10 +63,10 @@ export default function DashboardPage() {
             setUsage(u)
             setDataSource('database')
           }
-        } catch {
+        } catch (err: any) {
           if (active) {
-            setAssessments(loadAssessments())
-            setDataSource('session')
+            setDataSource('database')
+            setLoadError(err.message || 'Request failed')
           }
         }
       } else {
@@ -125,7 +127,7 @@ export default function DashboardPage() {
 
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-xl font-bold text-slate-100 tracking-tight">Dashboard</h2>
+          <h1 className="text-xl font-bold text-slate-100 tracking-tight">Dashboard</h1>
           <p className="text-sm text-slate-500 mt-0.5">
             {total} assessment{total !== 1 ? 's' : ''} — {dataSource === 'database' ? 'live B2B database' : 'browser session'}
           </p>
@@ -139,7 +141,7 @@ export default function DashboardPage() {
           <div className="flex items-center gap-2 text-xs bg-white/[0.04] border border-white/[0.07] rounded-lg px-3 py-2">
             <span className={`w-1.5 h-1.5 rounded-full pulse-dot ${dataSource === 'database' ? 'bg-emerald-400' : 'bg-amber-400'}`} />
             <span className="text-slate-400 font-medium">
-              {dataSource === 'database' ? 'Connected · B2B DB' : 'Session Only'}
+              {loadError ? 'Not connected' : dataSource === 'database' ? 'Connected · B2B DB' : 'Session Only'}
             </span>
           </div>
           {dataSource === 'session' ? (
@@ -155,7 +157,9 @@ export default function DashboardPage() {
         </div>
       </div>
 
-      {total === 0 ? (
+      {loadError ? (
+        <LoadError message={loadError} onRetry={() => window.location.reload()} />
+      ) : total === 0 ? (
         <div className="card p-16 text-center">
           <h3 className="text-lg font-bold text-slate-200 mb-2">No assessments yet</h3>
           <p className="text-sm text-slate-500">

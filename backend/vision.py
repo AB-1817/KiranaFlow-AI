@@ -179,7 +179,6 @@ def _run_inference_on_image(model: Any, image_path: str) -> Dict[str, Any]:
                 "confidence_mean": 0.0,
                 "class_ids": [],
                 "mean_bbox_area_ratio": 0.0,
-                "demo_mode": False,
                 "status": "ok",
             }
 
@@ -214,7 +213,6 @@ def _run_inference_on_image(model: Any, image_path: str) -> Dict[str, Any]:
             "confidence_mean": round(float(np.mean(confidences)), 4) if confidences else 0.0,
             "class_ids": class_ids,
             "mean_bbox_area_ratio": round(mean_box_ratio, 6),
-            "demo_mode": False,
             "status": "ok",
         }
     except VisionInferenceError:
@@ -530,7 +528,6 @@ def extract_vision_features(image_paths: List[str]) -> Dict[str, Any]:
         "shelf_layers": shelf_layers,
         "unique_class_ids": sorted(unique_classes),
         "images_analyzed": images_analyzed,
-        "demo_mode": False,
         "model_path": str(_resolve_model_path()),
         "calibration_note": calibration_note,
         "category_value_breakdown": category_value_breakdown,
@@ -556,7 +553,6 @@ def _empty_features() -> Dict[str, Any]:
         "shelf_layers": 0.0,
         "unique_class_ids": [],
         "images_analyzed": 0,
-        "demo_mode": False,
         "model_path": str(_resolve_model_path() or "unavailable"),
         "calibration_note": "uncalibrated_unit_proxy_120_inr",
         "category_value_breakdown": {},

@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from 'react'
 import Link from 'next/link'
+import LoadError from '@/components/LoadError'
 import {
   loadAssessments,
   loadB2BCredentials,
@@ -24,6 +25,7 @@ export default function PortfolioPage() {
   const [apiKey, setApiKey] = useState('')
   const [dataSource, setDataSource] = useState<'database' | 'session'>('session')
   const [mounted, setMounted] = useState(false)
+  const [loadError, setLoadError] = useState<string | null>(null)
 
   useEffect(() => {
     let active = true
@@ -38,10 +40,10 @@ export default function PortfolioPage() {
             setAssessments(rows.map(normalizeV1AssessmentToStored))
             setDataSource('database')
           }
-        } catch {
+        } catch (err: any) {
           if (active) {
-            setAssessments(loadAssessments())
-            setDataSource('session')
+            setDataSource('database')
+            setLoadError(err.message || 'Request failed')
           }
         }
       } else {
@@ -55,6 +57,14 @@ export default function PortfolioPage() {
   }, [])
 
   if (!mounted) return null
+
+  if (loadError) {
+    return (
+      <div className="max-w-[1800px] mx-auto px-4 sm:px-6 py-6">
+        <LoadError message={loadError} onRetry={() => window.location.reload()} />
+      </div>
+    )
+  }
 
   const total = assessments.length
   const totalRevenue = assessments.reduce((s, a) => s + a.result.monthly_revenue, 0)
@@ -101,7 +111,7 @@ export default function PortfolioPage() {
       <div className="max-w-[1800px] mx-auto px-4 sm:px-6 py-6">
         <div className="flex items-center justify-between mb-6">
           <div>
-            <h2 className="text-xl font-bold text-slate-100 tracking-tight">Portfolio</h2>
+            <h1 className="text-xl font-bold text-slate-100 tracking-tight">Portfolio</h1>
             <p className="text-sm text-slate-500 mt-0.5">All assessed cases — NBFC analyst view ({dataSource === 'database' ? 'B2B DB' : 'session'})</p>
           </div>
           {dataSource === 'session' && <Link href="/console" className="btn-secondary text-xs">Connect B2B API Key</Link>}
@@ -119,7 +129,7 @@ export default function PortfolioPage() {
 
       <div className="flex items-center justify-between">
         <div>
-          <h2 className="text-xl font-bold text-slate-100 tracking-tight">Portfolio</h2>
+          <h1 className="text-xl font-bold text-slate-100 tracking-tight">Portfolio</h1>
           <p className="text-sm text-slate-500 mt-0.5">
             {total} case{total !== 1 ? 's' : ''} — {dataSource === 'database' ? 'live B2B database' : 'browser session'}
           </p>

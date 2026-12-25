@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from 'react'
 import Link from 'next/link'
+import LoadError from '@/components/LoadError'
 import {
   AuditEvent,
   clearStore,
@@ -40,8 +41,10 @@ export default function AuditPage() {
   const [overrideMsg, setOverrideMsg] = useState<string | null>(null)
   const [pendingOverrides, setPendingOverrides] = useState<OverrideRequestInfo[]>([])
   const [mounted, setMounted] = useState(false)
+  const [loadError, setLoadError] = useState<string | null>(null)
 
   const refreshLogs = async (key: string) => {
+    setLoadError(null)
     if (key) {
       try {
         const [dbLogs, reqs] = await Promise.all([
@@ -66,8 +69,12 @@ export default function AuditPage() {
         )
         setDataSource('database')
         return
-      } catch {
-        // Fallback smoothly to local events
+      } catch (err: any) {
+        setPendingOverrides([])
+        setEvents([])
+        setDataSource('database')
+        setLoadError(err.message || 'Request failed')
+        return
       }
     }
     setPendingOverrides([])
@@ -117,7 +124,7 @@ export default function AuditPage() {
     <div className="max-w-[1800px] mx-auto px-4 sm:px-6 py-6 space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-xl font-bold text-slate-100 tracking-tight">Audit Log</h2>
+          <h1 className="text-xl font-bold text-slate-100 tracking-tight">Audit Log</h1>
           <p className="text-sm text-slate-500 mt-0.5">
             {events.length} immutable event{events.length !== 1 ? 's' : ''} across {uniqueCases.length} resource{uniqueCases.length !== 1 ? 's' : ''} —{' '}
             {dataSource === 'database' ? 'live B2B audit_logs table' : 'browser session'}
@@ -139,7 +146,9 @@ export default function AuditPage() {
         </div>
       </div>
 
-      {events.length === 0 ? (
+      {loadError ? (
+        <LoadError message={loadError} onRetry={() => refreshLogs(apiKey)} />
+      ) : events.length === 0 ? (
         <div className="card p-16 text-center">
           <h3 className="text-lg font-bold text-slate-200 mb-2">No audit events yet</h3>
           <p className="text-sm text-slate-500">

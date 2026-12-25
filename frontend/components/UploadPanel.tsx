@@ -279,6 +279,7 @@ export default function UploadPanel({
             type="text" 
             value={address} 
             onChange={e => setAddress(e.target.value)}
+            aria-label="Search for the store location"
             placeholder="Search address, landmark, or pincode..." 
             className="input text-xs py-2.5 pr-10 bg-[var(--canvas)] focus:border-[var(--primary)]" 
             style={{ paddingLeft: '36px' }}

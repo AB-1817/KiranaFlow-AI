@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from typing import List, Optional
 
 from fastapi import HTTPException, UploadFile
 from PIL import Image
@@ -39,6 +40,48 @@ def _kind_of(dest: Path) -> str:
     if ext in _VIDEO_EXTS:
         return "video"
     return "image"
+
+
+def check_upload_batch(
+    store_photos: List[UploadFile],
+    bank_statement: Optional[UploadFile],
+    supplier_bill: Optional[UploadFile],
+    payment_receipt: Optional[UploadFile],
+    shop_video: Optional[UploadFile],
+) -> None:
+    """Photo count and file types for one assessment (demo and v1)."""
+    if len(store_photos) < 3:
+        raise HTTPException(400, f"Minimum 3 store photos required. Got {len(store_photos)}.")
+    if len(store_photos) > 5:
+        raise HTTPException(400, f"Maximum 5 store photos allowed. Got {len(store_photos)}.")
+    if bank_statement is not None and not _is_pdf(bank_statement):
+        raise HTTPException(400, "bank_statement must be a PDF file.")
+    if supplier_bill is not None and not _is_image(supplier_bill):
+        raise HTTPException(400, "supplier_bill must be a JPG or PNG image.")
+    if payment_receipt is not None and not _is_image(payment_receipt):
+        raise HTTPException(400, "payment_receipt must be a JPG or PNG image.")
+    if shop_video is not None and not _is_video(shop_video):
+        raise HTTPException(400, "shop_video must be MP4, MOV, AVI, or MKV.")
+    for i, photo in enumerate(store_photos):
+        if not _is_image(photo):
+            raise HTTPException(400, f"store_photos[{i}] must be JPG or PNG.")
+
+
+def _is_pdf(upload: UploadFile) -> bool:
+    ct = (upload.content_type or "").lower()
+    return "pdf" in ct or (upload.filename or "").lower().endswith(".pdf")
+
+
+def _is_image(upload: UploadFile) -> bool:
+    ct = (upload.content_type or "").lower()
+    ext = Path(upload.filename or "").suffix.lower()
+    return any(x in ct for x in ("jpeg", "jpg", "png")) or ext in _IMAGE_EXTS
+
+
+def _is_video(upload: UploadFile) -> bool:
+    ct = (upload.content_type or "").lower()
+    ext = Path(upload.filename or "").suffix.lower()
+    return ct.startswith("video/") or ext in _VIDEO_EXTS
 
 
 def save_upload(upload: UploadFile, dest: Path) -> Path:

@@ -40,16 +40,17 @@ export default function Navigation() {
   const pathname = usePathname()
 
   return (
-    <nav style={{ background: 'var(--canvas)', borderBottom: '1px solid var(--hairline)' }}>
-      <div className="max-w-[1800px] mx-auto px-6">
-        <div className="flex items-center gap-0.5 h-11">
+    <nav aria-label="Main" style={{ background: 'var(--canvas)', borderBottom: '1px solid var(--hairline)' }}>
+      <div className="max-w-[1800px] mx-auto px-2 sm:px-6">
+        <div className="flex items-center gap-0.5 h-11 overflow-x-auto">
           {tabs.map((tab) => {
             const active = pathname === tab.href
             return (
               <Link
                 key={tab.href}
                 href={tab.href}
-                className="flex items-center gap-2 px-4 h-full text-xs font-medium transition-colors duration-150 border-b-2"
+                aria-current={active ? 'page' : undefined}
+                className="flex items-center gap-2 px-3 sm:px-4 h-full shrink-0 whitespace-nowrap text-xs font-medium transition-colors duration-150 border-b-2"
                 style={{
                   color: active ? 'var(--ink)' : 'var(--muted)',
                   borderBottomColor: active ? 'var(--primary)' : 'transparent',

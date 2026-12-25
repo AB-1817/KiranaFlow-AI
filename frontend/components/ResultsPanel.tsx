@@ -283,9 +283,6 @@ export default function ResultsPanel({ result, apiKey }: Props) {
       <div className="card p-5">
         <div className="flex items-center justify-between mb-4">
           <p className="label">Vision Intelligence — YOLO Analysis</p>
-          {vf.demo_mode && (
-            <span className="badge badge-demo text-[9px]">Demo Mode</span>
-          )}
         </div>
 
         {/* Top stats */}

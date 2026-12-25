@@ -211,6 +211,7 @@ export default function Home() {
 
   return (
     <div className="max-w-[1800px] mx-auto px-4 sm:px-6 py-6">
+      <h1 className="sr-only">Underwrite a store</h1>
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
 
         {/* ── LEFT: Upload Panel ── */}

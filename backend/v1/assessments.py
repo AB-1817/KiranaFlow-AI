@@ -48,47 +48,9 @@ from security import (
 )
 from sizing import STORE_CATEGORIES, size_loan
 from underwriting import paths, pipeline
-from uploads import save_upload
+from uploads import check_upload_batch, save_upload
 from v1.common import _apply_headers, _rate_headers, router
 from v1.jobs import _complete_assessment_row, _job_run_spec, _run_job_inline
-
-
-def _validate_upload_files(
-    store_photos: List[UploadFile],
-    bank_statement: Optional[UploadFile],
-    supplier_bill: Optional[UploadFile],
-    payment_receipt: Optional[UploadFile],
-    shop_video: Optional[UploadFile],
-) -> None:
-    if len(store_photos) < 3:
-        raise HTTPException(400, f"Minimum 3 store photos required. Got {len(store_photos)}.")
-    if len(store_photos) > 5:
-        raise HTTPException(400, f"Maximum 5 store photos allowed. Got {len(store_photos)}.")
-
-    def _is_pdf(u: UploadFile) -> bool:
-        return "pdf" in (u.content_type or "").lower() or (u.filename or "").lower().endswith(".pdf")
-
-    def _is_img(u: UploadFile) -> bool:
-        ct = (u.content_type or "").lower()
-        fn = (u.filename or "").lower()
-        return any(x in ct for x in ("jpeg", "jpg", "png")) or fn.endswith((".jpg", ".jpeg", ".png"))
-
-    def _is_vid(u: UploadFile) -> bool:
-        ct = (u.content_type or "").lower()
-        fn = (u.filename or "").lower()
-        return ct.startswith("video/") or fn.endswith((".mp4", ".mov", ".avi", ".mkv"))
-
-    if bank_statement is not None and not _is_pdf(bank_statement):
-        raise HTTPException(400, "bank_statement must be a PDF file.")
-    if supplier_bill is not None and not _is_img(supplier_bill):
-        raise HTTPException(400, "supplier_bill must be a JPG or PNG image.")
-    if payment_receipt is not None and not _is_img(payment_receipt):
-        raise HTTPException(400, "payment_receipt must be a JPG or PNG image.")
-    if shop_video is not None and not _is_vid(shop_video):
-        raise HTTPException(400, "shop_video must be MP4, MOV, AVI, or MKV.")
-    for i, photo in enumerate(store_photos):
-        if not _is_img(photo):
-            raise HTTPException(400, f"store_photos[{i}] must be JPG or PNG.")
 
 
 def _store_batch_files(
@@ -199,7 +161,7 @@ async def create_v1_assessment(
                 headers=_rate_headers(auth, {"X-Idempotency-Replayed": "true"}),
             )
 
-    _validate_upload_files(store_photos, bank_statement, supplier_bill, payment_receipt, shop_video)
+    check_upload_batch(store_photos, bank_statement, supplier_bill, payment_receipt, shop_video)
     if store_category not in STORE_CATEGORIES:
         raise HTTPException(400, f"store_category must be one of: {', '.join(STORE_CATEGORIES)}.")
 

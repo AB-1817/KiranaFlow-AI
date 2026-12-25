@@ -137,7 +137,15 @@ def _b64url_decode(val: str) -> bytes:
     return base64.urlsafe_b64decode((val + pad).encode("ascii"))
 
 
-def create_operator_jwt(user: OperatorUser, ttl_seconds: int = 8 * 3600) -> str:
+def operator_session_seconds() -> int:
+    try:
+        minutes = int(os.getenv("OPERATOR_SESSION_MINUTES", "") or 60)
+    except ValueError:
+        minutes = 60
+    return max(5, min(minutes, 8 * 60)) * 60
+
+
+def create_operator_jwt(user: OperatorUser, ttl_seconds: Optional[int] = None) -> str:
     """Issue signed HS256 JWT for authenticated enterprise dashboard operators."""
     now = int(time.time())
     header = {"alg": "HS256", "typ": "JWT"}
@@ -147,7 +155,7 @@ def create_operator_jwt(user: OperatorUser, ttl_seconds: int = 8 * 3600) -> str:
         "role": user.role,
         "tenant_id": user.tenant_id,
         "iat": now,
-        "exp": now + max(60, int(ttl_seconds)),
+        "exp": now + max(60, int(ttl_seconds or operator_session_seconds())),
     }
     signing_input = (
         f"{_b64url_encode(json.dumps(header, separators=(',', ':')).encode('utf-8'))}."

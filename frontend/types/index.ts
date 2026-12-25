@@ -19,7 +19,6 @@ export interface VisionFeatures {
   sku_diversity_proxy: number
   refill_signal_proxy: string
   images_analyzed: number
-  demo_mode?: boolean
   calibration_note?: string
   category_value_breakdown?: Record<string, any>
   per_image: PerImageResult[]
