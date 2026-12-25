@@ -289,3 +289,31 @@ class ReviewRequest(Base):
     resolution_notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     resolved_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class FieldRecord(Base):
+    """Verified sales for one assessed store, collected to measure accuracy."""
+
+    __tablename__ = "field_records"
+    __table_args__ = (UniqueConstraint("assessment_id", name="uq_field_record_assessment"),)
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False, index=True)
+    assessment_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    store_ref: Mapped[str] = mapped_column(String(128), nullable=False)
+    city: Mapped[str] = mapped_column(String(80), nullable=False)
+    store_size_sqft: Mapped[int] = mapped_column(Integer, nullable=False)
+    store_category: Mapped[str] = mapped_column(String(40), nullable=False)
+    latitude: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    longitude: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    verified_monthly_sales: Mapped[float] = mapped_column(Float, nullable=False)
+    verification_method: Mapped[str] = mapped_column(String(32), nullable=False)
+    verification_days: Mapped[int] = mapped_column(Integer, nullable=False)
+    # Estimates are copied here so the figures survive assessment retention.
+    formula_revenue: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    model_revenue: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    features_json: Mapped[Dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    holdout: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    photo_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    collected_by: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)

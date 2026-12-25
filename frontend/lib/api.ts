@@ -484,3 +484,15 @@ export async function requestReview(assessmentId: string, contact: string, messa
   if (!res.ok) throw await parseErrorResponse(res)
   return res.json()
 }
+
+export async function createFieldRecord(token: string, fields: Record<string, string>, photos: File[]): Promise<void> {
+  const body = new FormData()
+  Object.entries(fields).forEach(([name, value]) => body.append(name, value))
+  photos.forEach((photo) => body.append('photos', photo))
+  const res = await fetch(`${API_BASE_URL}/v1/field-records`, {
+    method: 'POST',
+    body,
+    headers: buildCredentialHeaders(token),
+  })
+  if (!res.ok) throw await parseErrorResponse(res)
+}

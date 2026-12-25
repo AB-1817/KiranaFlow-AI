@@ -9,6 +9,7 @@
 | Review request contact and message | 90 days after resolution | `REVIEW_CONTACT_RETENTION_DAYS` |
 | Assessment details (location, document analysis, lender's reference) | **not set: kept until a period is configured** | `ASSESSMENT_RETENTION_DAYS` |
 | Decision, amount, reason codes, audit log | kept | |
+| Accuracy study: verified sales and photos (faces blurred) | until consent is withdrawn | `DELETE /v1/field-records/{id}` |
 
 Deleting a file from storage does not remove it from database backups made earlier.
 

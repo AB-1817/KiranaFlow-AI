@@ -315,6 +315,7 @@ export default function ConsolePage() {
             Provision tenants, mint SHA-256 API keys (<code className="mono">kf_live_</code> / <code className="mono">kf_test_</code>), monitor metered quota &amp; webhooks
           </p>
         </div>
+        <a href="/collect" className="btn-secondary text-xs">Field collection</a>
         <a
           href={`${API_BASE_URL}/docs`}
           target="_blank"

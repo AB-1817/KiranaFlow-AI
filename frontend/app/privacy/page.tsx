@@ -7,6 +7,7 @@ const sections: [string, string][] = [
   ['What we collect', 'Shop photos, the shop location, and any bank statement, supplier bill, payment receipt or video you choose to send.'],
   ['Why', 'To help a lender estimate the shop’s cash flow and check the evidence. A credit officer makes the decision.'],
   ['How long', 'Uploaded files are deleted after about an hour. The lender keeps the assessment result for as long as its record-keeping duties require.'],
+  ['Accuracy study', 'Only if you agree separately: your verified sales figure and shop photos, with faces blurred, are kept to test how accurate the tool is. You can withdraw at any time.'],
   ['Who else handles it', 'Our hosting, storage and error-reporting providers. Address search on the map is sent to OpenStreetMap.'],
   ['Your choices', 'You can ask the lender what is held about you, ask for it to be corrected or erased, and ask for a decision to be reviewed.'],
 ]

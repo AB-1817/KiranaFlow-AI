@@ -127,3 +127,17 @@ def purge_remote(ttl_seconds: int) -> int:
     ]
     _delete(stale)
     return len(stale)
+
+
+# ── Field study photos (kept with research consent until withdrawn) ──────────
+
+
+def publish_field_photos(record_id: str, folder: Path) -> None:
+    if remote_enabled():
+        for path in folder.iterdir():
+            _put(path, f"field/{record_id}/{path.name}")
+
+
+def delete_field_photos(record_id: str) -> None:
+    if remote_enabled():
+        _delete([obj["Key"] for obj in _list(f"field/{record_id}/")])

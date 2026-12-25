@@ -33,4 +33,6 @@ A credit officer sees every assumption and can correct it. In pilot mode (the de
 
 ## Before relying on it
 
+The tools for this are `/collect` and `backend/scripts/accuracy_report.py`.
+
 Collect verified sales for real stores, keep a group of them out of all training, agree an accuracy target with the lender in advance, and compare the formula and XGBoost on the unseen stores.

@@ -43,7 +43,7 @@ backend/
   scripts/          model export, detector evaluation, retraining, map cache
   tests/
 frontend/app/       underwrite, dashboard, portfolio, audit, console
-docs/               model card, runbook, load test, data retention
+docs/               model card, runbook, load test, data retention, pilot summary
 render.yaml         Render deployment (web, worker, database)
 ```
 
@@ -102,6 +102,17 @@ python -m pytest tests -v
 cd frontend
 npx tsc --noEmit && npm run lint && npm run build
 ```
+
+## Measuring accuracy
+
+Field staff record each shop at `/collect` (linked from the API Console): photos, location, consent, and verified monthly sales. About 30% of shops, fixed by their reference, are held out and never used for training.
+
+```bash
+cd backend
+python scripts/accuracy_report.py --out report.md --summary ../docs/PILOT_SUMMARY.md
+```
+
+The report gives the average error and share within 25% by city, store size and category, compares the formula with XGBoost, and shows drift. No accuracy figure is produced below 50 held-out shops.
 
 ## Settings
 
