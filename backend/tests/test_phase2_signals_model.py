@@ -22,6 +22,7 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 import api  # noqa: E402
+from underwriting import paths, pipeline  # noqa: E402
 import bank_parser  # noqa: E402
 import fraudengine  # noqa: E402
 import fusion_engine  # noqa: E402
@@ -30,6 +31,7 @@ import geoutils  # noqa: E402
 import ocr_processor  # noqa: E402
 import osm_cache  # noqa: E402
 from population_data import PopulationDatasetManager  # noqa: E402
+from scripts.prewarm_osm_cache import import_nagpur_overpass_dump  # noqa: E402
 
 
 # ── Helpers & Isolation ───────────────────────────────────────────────────────
@@ -43,8 +45,8 @@ def isolate_runtime_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
     thumbs_dir = tmp_path / "_report_thumbs"
     thumbs_dir.mkdir(parents=True, exist_ok=True)
-    monkeypatch.setattr(api, "REPORT_THUMBS_DIR", thumbs_dir)
-    monkeypatch.setattr(api, "TEMP_UPLOADS_DIR", tmp_path / "temp_uploads")
+    monkeypatch.setattr(paths, "REPORT_THUMBS_DIR", thumbs_dir)
+    monkeypatch.setattr(paths, "TEMP_UPLOADS_DIR", tmp_path / "temp_uploads")
     (tmp_path / "temp_uploads").mkdir(parents=True, exist_ok=True)
 
     gatekeeper.set_gatekeeper_test_hooks(semantic_fn=None, coco_fn=None)
@@ -223,7 +225,10 @@ def test_geo_provenance_cached_and_live_timeout_enforced(
     assert recorded_timeouts and max(recorded_timeouts) <= 5
 
 
-def test_real_nagpur_snapshot_in_repo_cache_matches():
+def test_real_nagpur_snapshot_in_repo_cache_matches(tmp_path, monkeypatch):
+    # .osm_cache/ is gitignored, so build it from the committed Overpass snapshot.
+    monkeypatch.setattr(osm_cache, "_CACHE_DIR", tmp_path / "osm_cache")
+    assert import_nagpur_overpass_dump()
     bundle = geoutils.build_geo_feature_bundle(
         lat=21.1458,
         lon=79.0882,
@@ -415,7 +420,7 @@ def test_predict_wires_real_shap_pune_geo_bank_and_payment_mismatch(
         coco_fn=lambda _: [],
     )
     monkeypatch.setattr(
-        api,
+        pipeline,
         "extract_vision_features",
         lambda paths: {
             "shelf_density_index": 0.65,
@@ -450,7 +455,7 @@ def test_predict_wires_real_shap_pune_geo_bank_and_payment_mismatch(
         },
     )
     monkeypatch.setattr(
-        api,
+        pipeline,
         "audit_image_batch",
         lambda paths, claimed_lat=None, claimed_lon=None, original_filenames=None: {
             "overall_confidence": 0.95,
@@ -461,9 +466,9 @@ def test_predict_wires_real_shap_pune_geo_bank_and_payment_mismatch(
     monkeypatch.setattr(osm_cache, "_CACHE_DIR", tmp_path / "no_osm_cache")
     monkeypatch.setattr(geoutils, "OSMNX_AVAILABLE", False)
 
-    monkeypatch.setattr(api, "OCR_AVAILABLE", True)
+    monkeypatch.setattr(pipeline, "OCR_AVAILABLE", True)
     monkeypatch.setattr(
-        api,
+        pipeline,
         "_ocr_process_bill",
         lambda _: {
             "supplier_name": "METRO CASH & CARRY",
@@ -474,7 +479,7 @@ def test_predict_wires_real_shap_pune_geo_bank_and_payment_mismatch(
         },
     )
     monkeypatch.setattr(
-        api,
+        pipeline,
         "_ocr_process_receipt",
         lambda _: {
             "payment_date": "2026-02-18",
@@ -484,7 +489,7 @@ def test_predict_wires_real_shap_pune_geo_bank_and_payment_mismatch(
         },
     )
     monkeypatch.setattr(
-        api,
+        pipeline,
         "run_truth_layer",
         lambda stock_val, bill_path: {
             "supplier_name": "METRO CASH & CARRY",
@@ -505,7 +510,7 @@ def test_predict_wires_real_shap_pune_geo_bank_and_payment_mismatch(
         resp = client.post(
             "/predict",
             files=files,
-            data={"lat": "18.5204", "lon": "73.8567", "inventory_days": "25", "receivable_days": "5", "payable_days": "15"},
+            data={"lat": "18.5204", "lon": "73.8567", "inventory_days": "25", "receivable_days": "5", "payable_days": "0"},
         )
     finally:
         for _, tup in files:
@@ -523,7 +528,9 @@ def test_predict_wires_real_shap_pune_geo_bank_and_payment_mismatch(
     assert body["bank_analysis"]["transaction_count"] >= 10
     assert body["payment_reconciliation"]["status"] == "mismatch"
     assert "PAYMENT_BILL_DATE_MISMATCH" in body["reason_codes"]
-    assert "BANK_VS_VISION_REVENUE_DIVERGENCE" in body["reason_codes"]
+    # The lower bank figure sizes the loan; a 2.5x gap to the stock estimate is not flagged.
+    assert body["loan_sizing"]["revenue_basis"] == "bank_inflow"
+    assert "BANK_VS_VISION_REVENUE_DIVERGENCE" not in body["reason_codes"]
     assert body["trust_score"] <= 0.45
     assert body["decision_status"] == "MANUAL_REVIEW"
 

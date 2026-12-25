@@ -12,8 +12,10 @@ Three-layer free open-source architecture:
 
 from __future__ import annotations
 
+from app_config import is_local_env
 import logging
 import os
+import threading
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -54,6 +56,17 @@ NEGATIVE_PROMPTS: List[Tuple[str, str]] = [
     ("blank wall or solid dark screen", "NON_STORE_EMPTY_OR_SURFACE"),
 ]
 
+# Pictures that are not a camera looking at a real place. Kept apart from the lists above
+# so they do not change the other scores. Compared only with the best store prompt.
+ARTIFICIAL_PROMPTS: List[Tuple[str, str]] = [
+    ("a flat digital drawing made of coloured rectangles", "NON_STORE_DRAWN_OR_RENDERED"),
+    ("a cartoon or illustration of shop shelves", "NON_STORE_DRAWN_OR_RENDERED"),
+    ("a computer generated 3d render of a store", "NON_STORE_DRAWN_OR_RENDERED"),
+    ("a photograph of a computer monitor or phone screen", "NON_STORE_SCREEN_PHOTO"),
+]
+# In logits. On 2026-12-25 real shop photos scored -2.1 or lower and drawings +5 or higher.
+ARTIFICIAL_MARGIN = 2.0
+
 # COCO class indices for negative domain filtering
 _COCO_ANIMAL_IDS = {14: "bird", 15: "cat", 16: "dog", 17: "horse", 18: "sheep", 19: "cow", 20: "elephant", 21: "bear"}
 _COCO_VEHICLE_IDS = {1: "bicycle", 2: "car", 3: "motorcycle", 5: "bus", 7: "truck"}
@@ -91,7 +104,39 @@ def _extract_tensor(out: Any) -> Any:
     return out
 
 
+# Without the lock a second thread sees "load attempted" and silently skips the check.
+_model_load_lock = threading.RLock()
+
+
+def strict_models() -> bool:
+    """In production every gatekeeper model must be present; otherwise requests are refused."""
+    flag = os.environ.get("REQUIRE_GATEKEEPER", "").strip()
+    if flag:
+        return flag == "1"
+    return not is_local_env()
+
+
+def missing_models() -> List[str]:
+    """Load the gatekeeper models and name any that cannot be used."""
+    missing = []
+    if _custom_semantic_fn is None and _load_siglip() is None:
+        missing.append("siglip")
+    if _custom_coco_fn is None and _load_coco_yolo() is None:
+        missing.append("coco")
+    return missing
+
+
 def _load_siglip() -> Optional[Any]:
+    with _model_load_lock:
+        return _load_siglip_unlocked()
+
+
+def _load_coco_yolo() -> Optional[Any]:
+    with _model_load_lock:
+        return _load_coco_yolo_unlocked()
+
+
+def _load_siglip_unlocked() -> Optional[Any]:
     """Lazily load SigLIP ONNX classifier (fast CPU path) or HF PyTorch fallback."""
     global _siglip_bundle, _siglip_load_attempted
     if _siglip_bundle is not None:
@@ -130,8 +175,13 @@ def _load_siglip() -> Optional[Any]:
             txt_raw = model.get_text_features(**text_inputs)
             text_embeds = _extract_tensor(txt_raw)
             text_embeds = text_embeds / text_embeds.norm(p=2, dim=-1, keepdim=True)
+            art_inputs = processor(
+                text=[p for p, _ in ARTIFICIAL_PROMPTS], padding="max_length", truncation=True, return_tensors="pt"
+            )
+            art_embeds = _extract_tensor(model.get_text_features(**art_inputs))
+            art_embeds = art_embeds / art_embeds.norm(p=2, dim=-1, keepdim=True)
 
-        _siglip_bundle = ("torch", processor, model, text_embeds)
+        _siglip_bundle = ("torch", processor, model, text_embeds, art_embeds)
         logger.info("Stage-1 Gatekeeper loaded PyTorch SigLIP and prompt embeddings")
         return _siglip_bundle
     except Exception as e:
@@ -139,7 +189,7 @@ def _load_siglip() -> Optional[Any]:
         return None
 
 
-def _load_coco_yolo() -> Optional[Any]:
+def _load_coco_yolo_unlocked() -> Optional[Any]:
     """Lazily load YOLOv8n COCO ONNX (fast CPU path) or PyTorch fallback."""
     global _coco_model, _coco_load_attempted
     if _coco_model is not None:
@@ -288,7 +338,7 @@ def _score_siglip(image_path: str) -> Optional[Dict[str, Any]]:
             logger.warning(f"SigLIP ONNX scoring failed on {Path(image_path).name}: {e}")
             return None
 
-    _, processor, model, text_embeds = bundle
+    _, processor, model, text_embeds, art_embeds = bundle
     try:
         import torch
         with Image.open(image_path) as raw:
@@ -304,6 +354,9 @@ def _score_siglip(image_path: str) -> Optional[Dict[str, Any]]:
             )[0]
             sig_probs = torch.sigmoid(logits).cpu().tolist()
             sm_probs = torch.softmax(logits, dim=-1).cpu().tolist()
+            art_logits = (torch.matmul(img_embeds, art_embeds.t()) * model.logit_scale.exp() + model.logit_bias)[0]
+            art_idx = int(torch.argmax(art_logits))
+            art_margin = float(art_logits[art_idx] - logits[: len(STORE_PROMPTS)].max())
 
         n_store = len(STORE_PROMPTS)
         store_sig = float(max(sig_probs[:n_store]))
@@ -322,6 +375,8 @@ def _score_siglip(image_path: str) -> Optional[Dict[str, Any]]:
             "top_negative_score": round(neg_sig, 4),
             "negative_softmax": round(neg_sm, 4),
             "top_negative_code": neg_code,
+            "artificial_margin": round(art_margin, 4),
+            "artificial_code": ARTIFICIAL_PROMPTS[art_idx][1],
         }
     except Exception as e:
         logger.warning(f"SigLIP scoring failed on {Path(image_path).name}: {e}")
@@ -392,6 +447,11 @@ def evaluate_single_image(
             reasons.append("NON_STORE_IMAGE_DETECTED")
             hard_non_store_veto = True
 
+    if semantic is not None and float(semantic.get("artificial_margin", float("-inf"))) >= ARTIFICIAL_MARGIN:
+        reasons.append(str(semantic.get("artificial_code", "NON_STORE_DRAWN_OR_RENDERED")))
+        reasons.append("NON_STORE_IMAGE_DETECTED")
+        hard_non_store_veto = True
+
     if coco_dets:
         retail_cnt = int(retail_detections or 0)
         for det in coco_dets:
@@ -435,6 +495,10 @@ def evaluate_single_image(
     }
 
 
+class GatekeeperUnavailableError(RuntimeError):
+    pass
+
+
 def validate_store_batch(
     image_paths: List[str],
     vision_features: Optional[Dict[str, Any]] = None,
@@ -464,6 +528,12 @@ def validate_store_batch(
             any_hard_veto = True
         batch_reasons.extend(verdict["reasons"])
 
+    # A model that fails at run time must not turn into a silently weaker check.
+    degraded = strict_models() and any(
+        v["integrity"]["passed"] and (v["semantic"] is None or v["coco_objects_count"] is None)
+        for v in per_image_verdicts
+    )
+
     total_detections = int((vision_features or {}).get("total_product_detections", 0))
     overall_density = float((vision_features or {}).get("shelf_density_index", 0.0))
 
@@ -473,6 +543,8 @@ def validate_store_batch(
         batch_reasons.append("INSUFFICIENT_SUPPLY_EVIDENCE")
 
     unique_reasons = list(dict.fromkeys(batch_reasons))
+    if degraded:
+        raise GatekeeperUnavailableError("A store-verification model is unavailable.")
     passed = (not any_hard_veto) and (valid_store_count >= 2) and (
         vision_features is None or (total_detections >= 5 and overall_density >= 0.02)
     )

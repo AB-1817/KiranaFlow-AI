@@ -12,6 +12,7 @@ backend/.env
 backend/venv/
 backend/.venv/
 backend/.osm_cache/
+backend/models/siglip_vision.int8.onnx
 backend/.ultralytics_cache/
 backend/data/
 backend/temp_uploads/

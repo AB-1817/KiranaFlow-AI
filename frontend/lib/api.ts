@@ -7,6 +7,7 @@ import {
   B2BAuditLogEntry,
   GatekeeperRejectionDetail,
   HealthStatus,
+  LoanSizing,
   OperatorUserInfo,
   OverrideRequestInfo,
   PredictionResponse,
@@ -82,6 +83,8 @@ export async function submitPrediction(
     idempotencyKey?: string
     consentGranted?: boolean
     consentId?: string
+    captureToken?: string
+    storeCategory?: string
   }
 ): Promise<PredictionResponse> {
   const formData = new FormData()
@@ -100,6 +103,8 @@ export async function submitPrediction(
   if (options?.externalRefId) formData.append('external_ref_id', options.externalRefId)
   if (options?.consentGranted !== undefined) formData.append('consent_granted', String(options.consentGranted))
   if (options?.consentId) formData.append('consent_id', options.consentId)
+  if (options?.captureToken) formData.append('capture_token', options.captureToken)
+  if (options?.storeCategory) formData.append('store_category', options.storeCategory)
 
   const useB2B = Boolean(options?.apiKey && options.apiKey.trim())
   const url = useB2B ? `${API_BASE_URL}/v1/assessments` : `${API_BASE_URL}/predict`
@@ -142,6 +147,12 @@ export async function submitPrediction(
   return data as PredictionResponse
 }
 
+export async function getCaptureToken(): Promise<string> {
+  const response = await fetch(`${API_BASE_URL}/capture-token`, { method: 'POST' })
+  if (!response.ok) throw await parseErrorResponse(response)
+  return (await response.json()).capture_token
+}
+
 export async function checkHealth(): Promise<HealthStatus> {
   const response = await fetch(`${API_BASE_URL}/health`, { cache: 'no-store' })
   if (!response.ok) throw new Error('Health check failed')
@@ -158,7 +169,8 @@ export async function downloadReport(predictionData: PredictionResponse, apiKey?
     response = await fetch(`${API_BASE_URL}/generate_report`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(predictionData),
+      // Only the id is sent: the server prints its own copy of the result.
+      body: JSON.stringify({ session_id: predictionData.session_id }),
     })
   }
 
@@ -325,16 +337,15 @@ export async function deleteWebhook(apiKey: string, webhookId: string): Promise<
   if (!res.ok) throw await parseErrorResponse(res)
 }
 
-export async function overrideV1Assessment(
-  apiKeyOrJwt: string,
+export async function correctSizing(
+  authToken: string,
   assessmentId: string,
-  decisionStatus: 'AUTO_APPROVE' | 'MANUAL_REVIEW' | 'REJECTED_FRAUD',
-  notes: string
-): Promise<any> {
-  const res = await fetch(`${API_BASE_URL}/v1/assessments/${encodeURIComponent(assessmentId)}/override`, {
+  corrections: { stock_value?: number; turnover_days?: number; bank_monthly_inflow?: number; notes: string }
+): Promise<LoanSizing> {
+  const res = await fetch(`${API_BASE_URL}/v1/assessments/${encodeURIComponent(assessmentId)}/sizing`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...buildCredentialHeaders(apiKeyOrJwt) },
-    body: JSON.stringify({ decision_status: decisionStatus, notes }),
+    headers: { 'Content-Type': 'application/json', ...buildCredentialHeaders(authToken) },
+    body: JSON.stringify(corrections),
   })
   if (!res.ok) throw await parseErrorResponse(res)
   return res.json()
@@ -342,16 +353,37 @@ export async function overrideV1Assessment(
 
 export async function loginOperator(
   email: string,
-  password: string
+  password: string,
+  mfaCode?: string
 ): Promise<{ access_token: string; token_type: string; user: OperatorUserInfo }> {
   const res = await fetch(`${API_BASE_URL}/v1/auth/login`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ email, password }),
+    body: JSON.stringify({ email, password, mfa_code: mfaCode || undefined }),
   })
   if (!res.ok) throw await parseErrorResponse(res)
   return res.json()
 }
+
+async function postAuth(path: string, body: unknown, sessionToken?: string): Promise<any> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+  if (sessionToken) Object.assign(headers, buildCredentialHeaders(sessionToken))
+  const res = await fetch(`${API_BASE_URL}/v1/auth/${path}`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(body),
+  })
+  if (!res.ok) throw await parseErrorResponse(res)
+  return res.json()
+}
+
+export const setupMfa = (sessionToken: string): Promise<{ secret: string }> =>
+  postAuth('mfa/setup', {}, sessionToken)
+
+export const enableMfa = (sessionToken: string, code: string) => postAuth('mfa/enable', { code }, sessionToken)
+
+export const resetPassword = (token: string, newPassword: string) =>
+  postAuth('password-reset', { token, new_password: newPassword })
 
 export async function createOperatorUser(
   adminToken: string,
@@ -418,12 +450,13 @@ export async function reviewV1OverrideRequest(
   authToken: string,
   requestId: string,
   action: 'approve' | 'reject',
-  reviewNotes: string
+  reviewNotes: string,
+  checklist: string[] = []
 ): Promise<any> {
   const res = await fetch(`${API_BASE_URL}/v1/override-requests/${encodeURIComponent(requestId)}/review`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...buildCredentialHeaders(authToken) },
-    body: JSON.stringify({ action, review_notes: reviewNotes }),
+    body: JSON.stringify({ action, review_notes: reviewNotes, checklist }),
   })
   if (!res.ok) throw await parseErrorResponse(res)
   return res.json()
@@ -441,4 +474,26 @@ export async function deleteAssessmentMedia(
   })
   if (!res.ok) throw await parseErrorResponse(res)
   return res.json()
+}
+
+export async function requestReview(assessmentId: string, contact: string, message: string): Promise<{ message: string }> {
+  const res = await fetch(`${API_BASE_URL}/v1/review-requests`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ assessment_id: assessmentId, contact, message }),
+  })
+  if (!res.ok) throw await parseErrorResponse(res)
+  return res.json()
+}
+
+export async function createFieldRecord(token: string, fields: Record<string, string>, photos: File[]): Promise<void> {
+  const body = new FormData()
+  Object.entries(fields).forEach(([name, value]) => body.append(name, value))
+  photos.forEach((photo) => body.append('photos', photo))
+  const res = await fetch(`${API_BASE_URL}/v1/field-records`, {
+    method: 'POST',
+    body,
+    headers: buildCredentialHeaders(token),
+  })
+  if (!res.ok) throw await parseErrorResponse(res)
 }

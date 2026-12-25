@@ -21,6 +21,7 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 import api  # noqa: E402
+from underwriting import paths, pipeline  # noqa: E402
 import assessment_service  # noqa: E402
 import bank_parser  # noqa: E402
 import db as db_mod  # noqa: E402
@@ -118,8 +119,8 @@ def enterprise_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     thumbs_dir = temp_uploads / "_report_thumbs"
     temp_uploads.mkdir(parents=True, exist_ok=True)
     thumbs_dir.mkdir(parents=True, exist_ok=True)
-    monkeypatch.setattr(api, "TEMP_UPLOADS_DIR", temp_uploads)
-    monkeypatch.setattr(api, "REPORT_THUMBS_DIR", thumbs_dir)
+    monkeypatch.setattr(paths, "TEMP_UPLOADS_DIR", temp_uploads)
+    monkeypatch.setattr(paths, "REPORT_THUMBS_DIR", thumbs_dir)
     monkeypatch.setattr(osm_cache, "_CACHE_DIR", tmp_path / "osm_cache")
     monkeypatch.setattr(geoutils, "OSMNX_AVAILABLE", False)
 
@@ -132,11 +133,11 @@ def enterprise_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         },
         coco_fn=lambda _: [],
     )
-    monkeypatch.setattr(api, "extract_vision_features", _mock_vision_payload)
+    monkeypatch.setattr(pipeline, "extract_vision_features", _mock_vision_payload)
     monkeypatch.setattr(
-        api,
+        pipeline,
         "audit_image_batch",
-        lambda paths, claimed_lat=None, claimed_lon=None, original_filenames=None: {
+        lambda paths, claimed_lat=None, claimed_lon=None, original_filenames=None, live_capture=False: {
             "overall_confidence": 0.95,
             "flags": [],
             "hard_fraud_veto": False,
@@ -290,7 +291,7 @@ def test_dpdp_face_blur_consent_and_erasure_lifecycle(enterprise_env, tmp_path: 
     assert ok_resp.status_code == 200, ok_resp.text
     asm_id = ok_resp.json()["assessment_id"]
     assert ok_resp.json()["consent_id"] == "dpdp_rcpt_99"
-    thumb_path = api.REPORT_THUMBS_DIR / f"{asm_id}.jpg"
+    thumb_path = paths.REPORT_THUMBS_DIR / f"{asm_id}.jpg"
     assert thumb_path.exists()
 
     del_resp = client.delete(
@@ -423,9 +424,14 @@ def test_rbac_jwt_maker_checker_separation_and_persistent_rate_limit(enterprise_
         "/v1/assessments",
         headers={"Authorization": f"Bearer {tokens['analyst@bank.in']}"},
         files=files,
-        data={"lat": "18.5204", "lon": "73.8567"},
+        data={
+            "lat": "18.5204",
+            "lon": "73.8567",
+            "capture_token": client.post("/capture-token").json()["capture_token"],
+        },
     )
     assert asm_resp.status_code == 200
+    assert asm_resp.json()["site_visit"]["verified"] is True, asm_resp.json()["site_visit"]
     asm_id = asm_resp.json()["assessment_id"]
 
     # Viewer cannot propose override -> 403
@@ -457,7 +463,11 @@ def test_rbac_jwt_maker_checker_separation_and_persistent_rate_limit(enterprise_
     good_rev = client.post(
         f"/v1/override-requests/{req_id}/review",
         headers={"Authorization": f"Bearer {tokens['checker2@bank.in']}"},
-        json={"action": "approve", "review_notes": "Dual-verified physical shop ledger"},
+        json={
+            "action": "approve",
+            "review_notes": "Dual-verified physical shop ledger",
+            "checklist": ["sign_matches_applicant", "stock_looks_real", "photos_show_one_shop"],
+        },
     )
     assert good_rev.status_code == 200
     assert good_rev.json()["status"] == "approved"

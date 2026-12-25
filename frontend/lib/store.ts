@@ -1,7 +1,7 @@
 /**
- * KiranaFlow AI — Local workspace store + B2B API credential persistence.
- * Syncs with live /v1/assessments DB when an active B2B API key is set in Console,
- * and falls back cleanly to real browser session assessments when running keyless.
+ * KiranaFlow AI — browser-tab workspace store.
+ * Credentials and keyless demo history live in sessionStorage, so closing the tab clears them.
+ * The platform admin token is never stored.
  */
 
 import { PredictionResponse } from '@/types'
@@ -22,7 +22,6 @@ export interface AuditEvent {
 
 export interface B2BCredentials {
   apiKey: string
-  adminToken: string
   tenantId: string
   operatorToken?: string
   operatorEmail?: string
@@ -33,27 +32,50 @@ const ASSESSMENTS_KEY = 'kf_assessments'
 const AUDIT_KEY = 'kf_audit'
 const B2B_CREDS_KEY = 'kf_b2b_creds'
 
-export function loadB2BCredentials(): B2BCredentials {
-  if (typeof window === 'undefined') return { apiKey: '', adminToken: '', tenantId: '', operatorToken: '', operatorEmail: '', operatorRole: '' }
+const EMPTY_CREDS: B2BCredentials = {
+  apiKey: '',
+  tenantId: '',
+  operatorToken: '',
+  operatorEmail: '',
+  operatorRole: '',
+}
+
+// Older versions kept tokens and borrower results in localStorage.
+function removeLegacyStorage() {
+  for (const key of [B2B_CREDS_KEY, ASSESSMENTS_KEY, AUDIT_KEY]) localStorage.removeItem(key)
+}
+
+function isExpired(jwt: string): boolean {
   try {
-    const parsed = JSON.parse(localStorage.getItem(B2B_CREDS_KEY) || '{}')
-    return {
-      apiKey: typeof parsed.apiKey === 'string' ? parsed.apiKey : '',
-      adminToken: typeof parsed.adminToken === 'string' ? parsed.adminToken : '',
-      tenantId: typeof parsed.tenantId === 'string' ? parsed.tenantId : '',
-      operatorToken: typeof parsed.operatorToken === 'string' ? parsed.operatorToken : '',
-      operatorEmail: typeof parsed.operatorEmail === 'string' ? parsed.operatorEmail : '',
-      operatorRole: typeof parsed.operatorRole === 'string' ? parsed.operatorRole : '',
+    const payload = jwt.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')
+    return Number(JSON.parse(atob(payload)).exp) * 1000 <= Date.now()
+  } catch {
+    return true
+  }
+}
+
+export function loadB2BCredentials(): B2BCredentials {
+  if (typeof window === 'undefined') return { ...EMPTY_CREDS }
+  removeLegacyStorage()
+  let creds = { ...EMPTY_CREDS }
+  try {
+    const parsed = JSON.parse(sessionStorage.getItem(B2B_CREDS_KEY) || '{}')
+    for (const key of Object.keys(EMPTY_CREDS) as (keyof B2BCredentials)[]) {
+      if (typeof parsed[key] === 'string') creds[key] = parsed[key]
     }
   } catch {
-    return { apiKey: '', adminToken: '', tenantId: '', operatorToken: '', operatorEmail: '', operatorRole: '' }
+    return creds
   }
+  if (creds.operatorToken && isExpired(creds.operatorToken)) {
+    creds = { ...creds, operatorToken: '', operatorEmail: '', operatorRole: '' }
+  }
+  return creds
 }
 
 export function saveB2BCredentials(creds: Partial<B2BCredentials>): B2BCredentials {
   const next = { ...loadB2BCredentials(), ...creds }
   if (typeof window !== 'undefined') {
-    localStorage.setItem(B2B_CREDS_KEY, JSON.stringify(next))
+    sessionStorage.setItem(B2B_CREDS_KEY, JSON.stringify(next))
   }
   return next
 }
@@ -139,7 +161,7 @@ export function normalizeV1AssessmentToStored(item: any): StoredAssessment {
 export function loadAssessments(): StoredAssessment[] {
   if (typeof window === 'undefined') return []
   try {
-    return JSON.parse(localStorage.getItem(ASSESSMENTS_KEY) || '[]')
+    return JSON.parse(sessionStorage.getItem(ASSESSMENTS_KEY) || '[]')
   } catch {
     return []
   }
@@ -152,11 +174,11 @@ export function saveAssessment(result: PredictionResponse): StoredAssessment {
     timestamp: new Date().toISOString(),
     result,
   }
-  localStorage.setItem(ASSESSMENTS_KEY, JSON.stringify([entry, ...existing].slice(0, 100)))
+  sessionStorage.setItem(ASSESSMENTS_KEY, JSON.stringify([entry, ...existing].slice(0, 100)))
 
   const auditEvents = buildAuditEvents(entry.id, result)
   const existingAudit = loadAuditEvents()
-  localStorage.setItem(AUDIT_KEY, JSON.stringify([...auditEvents, ...existingAudit].slice(0, 500)))
+  sessionStorage.setItem(AUDIT_KEY, JSON.stringify([...auditEvents, ...existingAudit].slice(0, 500)))
 
   return entry
 }
@@ -164,7 +186,7 @@ export function saveAssessment(result: PredictionResponse): StoredAssessment {
 export function loadAuditEvents(): AuditEvent[] {
   if (typeof window === 'undefined') return []
   try {
-    return JSON.parse(localStorage.getItem(AUDIT_KEY) || '[]')
+    return JSON.parse(sessionStorage.getItem(AUDIT_KEY) || '[]')
   } catch {
     return []
   }
@@ -172,8 +194,8 @@ export function loadAuditEvents(): AuditEvent[] {
 
 export function clearStore() {
   if (typeof window === 'undefined') return
-  localStorage.removeItem(ASSESSMENTS_KEY)
-  localStorage.removeItem(AUDIT_KEY)
+  sessionStorage.removeItem(ASSESSMENTS_KEY)
+  sessionStorage.removeItem(AUDIT_KEY)
 }
 
 function ts(offsetSeconds = 0): string {

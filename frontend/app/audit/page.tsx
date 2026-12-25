@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from 'react'
 import Link from 'next/link'
+import LoadError from '@/components/LoadError'
 import {
   AuditEvent,
   clearStore,
@@ -11,11 +12,16 @@ import {
 import {
   getV1AuditLogs,
   listV1OverrideRequests,
-  overrideV1Assessment,
   proposeV1Override,
   reviewV1OverrideRequest,
 } from '@/lib/api'
 import { OverrideRequestInfo } from '@/types'
+
+const CHECKLIST = [
+  ['sign_matches_applicant', 'The shop sign matches the applicant'],
+  ['stock_looks_real', 'The stock looks real'],
+  ['photos_show_one_shop', 'All photos show the same shop'],
+]
 
 const eventStyle = (event: string, status: string) => {
   if (status === 'flagged')                              return { icon: '⚠', color: 'text-red-400',     bg: 'bg-red-500/10 border-red-500/25' }
@@ -40,9 +46,12 @@ export default function AuditPage() {
   const [overrideNotes, setOverrideNotes] = useState('')
   const [overrideMsg, setOverrideMsg] = useState<string | null>(null)
   const [pendingOverrides, setPendingOverrides] = useState<OverrideRequestInfo[]>([])
+  const [ticked, setTicked] = useState<Record<string, string[]>>({})
   const [mounted, setMounted] = useState(false)
+  const [loadError, setLoadError] = useState<string | null>(null)
 
   const refreshLogs = async (key: string) => {
+    setLoadError(null)
     if (key) {
       try {
         const [dbLogs, reqs] = await Promise.all([
@@ -67,8 +76,12 @@ export default function AuditPage() {
         )
         setDataSource('database')
         return
-      } catch {
-        // Fallback smoothly to local events
+      } catch (err: any) {
+        setPendingOverrides([])
+        setEvents([])
+        setDataSource('database')
+        setLoadError(err.message || 'Request failed')
+        return
       }
     }
     setPendingOverrides([])
@@ -83,21 +96,8 @@ export default function AuditPage() {
     refreshLogs(token).finally(() => setMounted(true))
   }, [])
 
-  const handleOverride = async (e: React.FormEvent) => {
+  const handleProposeMaker = async (e: React.FormEvent) => {
     e.preventDefault()
-    setOverrideMsg(null)
-    if (!apiKey || !overrideId.trim() || overrideNotes.trim().length < 3) return
-    try {
-      await overrideV1Assessment(apiKey, overrideId.trim(), overrideStatus, overrideNotes.trim())
-      setOverrideMsg(`Updated ${overrideId.trim()} -> ${overrideStatus}`)
-      setOverrideNotes('')
-      await refreshLogs(apiKey)
-    } catch (err: any) {
-      setOverrideMsg(`Override failed: ${err.message}`)
-    }
-  }
-
-  const handleProposeMaker = async () => {
     setOverrideMsg(null)
     if (!apiKey || !overrideId.trim() || overrideNotes.trim().length < 3) return
     try {
@@ -114,7 +114,7 @@ export default function AuditPage() {
     setOverrideMsg(null)
     if (!apiKey) return
     try {
-      await reviewV1OverrideRequest(apiKey, requestId, action, `${action} via audit console`)
+      await reviewV1OverrideRequest(apiKey, requestId, action, `${action} via audit console`, ticked[requestId])
       setOverrideMsg(`Checker ${action}d override request ${requestId}`)
       await refreshLogs(apiKey)
     } catch (err: any) {
@@ -131,7 +131,7 @@ export default function AuditPage() {
     <div className="max-w-[1800px] mx-auto px-4 sm:px-6 py-6 space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-xl font-bold text-slate-100 tracking-tight">Audit Log</h2>
+          <h1 className="text-xl font-bold text-slate-100 tracking-tight">Audit Log</h1>
           <p className="text-sm text-slate-500 mt-0.5">
             {events.length} immutable event{events.length !== 1 ? 's' : ''} across {uniqueCases.length} resource{uniqueCases.length !== 1 ? 's' : ''} —{' '}
             {dataSource === 'database' ? 'live B2B audit_logs table' : 'browser session'}
@@ -153,7 +153,9 @@ export default function AuditPage() {
         </div>
       </div>
 
-      {events.length === 0 ? (
+      {loadError ? (
+        <LoadError message={loadError} onRetry={() => refreshLogs(apiKey)} />
+      ) : events.length === 0 ? (
         <div className="card p-16 text-center">
           <h3 className="text-lg font-bold text-slate-200 mb-2">No audit events yet</h3>
           <p className="text-sm text-slate-500">
@@ -174,8 +176,8 @@ export default function AuditPage() {
 
             {dataSource === 'database' && (
               <>
-                <form onSubmit={handleOverride} className="card p-4 space-y-2.5">
-                  <p className="label">Underwriter Override / Maker Proposal</p>
+                <form onSubmit={handleProposeMaker} className="card p-4 space-y-2.5">
+                  <p className="label">Propose a Decision Override</p>
                   <input
                     type="text"
                     placeholder="kf_asm_..."
@@ -199,12 +201,10 @@ export default function AuditPage() {
                     onChange={e => setOverrideNotes(e.target.value)}
                     className="input text-xs py-2"
                   />
-                  <button type="button" onClick={handleProposeMaker} className="btn-secondary w-full justify-center text-xs py-2">
-                    Propose Maker Override (Dual Approval)
-                  </button>
                   <button type="submit" className="btn-primary w-full justify-center text-xs py-2">
-                    Direct Admin Override
+                    Propose Override
                   </button>
+                  <p className="text-[11px] text-slate-500">A different logged-in operator must approve it.</p>
                   {overrideMsg && <p className="text-[11px] text-teal-400 mono">{overrideMsg}</p>}
                 </form>
 
@@ -219,6 +219,21 @@ export default function AuditPage() {
                             <span className="text-[10px] font-bold text-amber-300">{req.proposed_status}</span>
                           </div>
                           <p className="text-[11px] text-slate-400">{req.notes}</p>
+                          {req.proposed_status === 'AUTO_APPROVE' && CHECKLIST.map(([key, text]) => (
+                            <label key={key} className="flex items-center gap-2 text-[11px] text-slate-400">
+                              <input
+                                type="checkbox"
+                                checked={(ticked[req.request_id] || []).includes(key)}
+                                onChange={e => setTicked(t => ({
+                                  ...t,
+                                  [req.request_id]: e.target.checked
+                                    ? [...(t[req.request_id] || []), key]
+                                    : (t[req.request_id] || []).filter(k => k !== key),
+                                }))}
+                              />
+                              {text}
+                            </label>
+                          ))}
                           <div className="flex gap-1.5 pt-1">
                             <button
                               type="button"

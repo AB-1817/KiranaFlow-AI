@@ -23,13 +23,22 @@ RUN groupadd -r -g 10001 kiranaflow \
 
 WORKDIR /app
 
-COPY requirements.txt ./
-RUN pip install --upgrade pip && pip install -r requirements.txt
+COPY requirements.lock ./
+RUN pip install --upgrade pip && pip install -r requirements.lock
 
-COPY . .
+COPY --chown=kiranaflow:kiranaflow . .
+
+# The SigLIP encoder is too large for git. It is fetched at build time and checksum-verified.
+# Without it, production refuses assessments (see /health/ready).
+ARG SIGLIP_MODEL_URL=""
+ARG SIGLIP_MODEL_SHA256=""
+RUN if [ -n "$SIGLIP_MODEL_URL" ]; then \
+        curl -fsSL "$SIGLIP_MODEL_URL" -o models/siglip_vision.onnx \
+        && echo "$SIGLIP_MODEL_SHA256  models/siglip_vision.onnx" | sha256sum -c - ; \
+    fi
 
 RUN mkdir -p /app/data /app/temp_uploads /app/temp_uploads/_report_thumbs /app/.osm_cache /app/.ultralytics_cache \
-    && chown -R kiranaflow:kiranaflow /app /home/kiranaflow
+    && chown kiranaflow:kiranaflow /app /app/data /app/temp_uploads /app/temp_uploads/_report_thumbs /app/.osm_cache /app/.ultralytics_cache
 
 USER kiranaflow
 

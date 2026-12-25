@@ -99,7 +99,7 @@ def verify_stock_authenticity(
         return {
             "fraud_flag": None,
             "info_flag": "supplier_bill_not_verified",
-            "confidence_score": 0.90,
+            "confidence_score": 1.0,  # A missing bill is not evidence of fraud.
             "mismatch_ratio": None,
             "population_tier": tier,
             "applied_threshold": thresholds["mismatch_multiplier"],
@@ -251,7 +251,9 @@ def check_for_duplicates(new_hash: str, *, persist: bool = True) -> Dict[str, An
     }
 
 
-def audit_batch_duplicates(image_paths: List[str], *, persist_new: bool = True) -> Dict[str, Any]:
+def audit_batch_duplicates(
+    image_paths: List[str], *, persist_new: bool = True, check_history: bool = True
+) -> Dict[str, Any]:
     """Check both intra-batch duplicates (same upload repeated) and historical duplicates.
 
     Prevents partial-batch pollution of seen_hashes.json when duplicates exist.
@@ -297,7 +299,7 @@ def audit_batch_duplicates(image_paths: List[str], *, persist_new: bool = True) 
     historical_dup = False
     matched_hashes: List[str] = []
     with _HASH_LOCK:
-        existing_hashes = _read_seen_hashes()
+        existing_hashes = _read_seen_hashes() if check_history else []
         for fp in phashes:
             for existing in existing_hashes:
                 try:
@@ -398,11 +400,6 @@ class _FraudDetector:
         if stock_check.get("fraud_flag"):
             flags.append(str(stock_check["fraud_flag"]))
             is_suspicious = True
-
-        if not bank_parsed:
-            flags.append("Bank statement parsing incomplete")
-        if not bill_parsed:
-            flags.append("Supplier bill value unverified")
 
         return {
             "fraud_score": round(1.0 - float(stock_check["confidence_score"]), 3),

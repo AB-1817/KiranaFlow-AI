@@ -6,6 +6,13 @@ so every engine module reads from one place.
 
 from __future__ import annotations
 
+import os
+
+
+def is_local_env() -> bool:
+    """Only these may use built-in development secrets; staging and production may not."""
+    return os.getenv("ENVIRONMENT", "").strip().lower() in ("", "development", "dev", "test", "local")
+
 # ── Geo normalization caps (tuned for 500m radius in Indian metros) ───────────
 DEFAULT_MAX_NODE_DENSITY = 5000.0
 DEFAULT_MAX_POI_COUNT = 2000.0

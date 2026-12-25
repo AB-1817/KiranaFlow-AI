@@ -29,8 +29,11 @@ def resolve_database_url(explicit_url: str | None = None) -> str:
     url = (explicit_url or os.getenv("DATABASE_URL") or "").strip()
     if not url:
         return f"sqlite:///{DEFAULT_DB_PATH.as_posix()}"
-    if url.startswith("postgres://"):
-        return url.replace("postgres://", "postgresql+psycopg2://", 1)
+    # Name the installed driver. Hosts give postgres:// or postgresql://, and
+    # SQLAlchemy 2.1 reads the latter as psycopg 3, which is not installed.
+    for prefix in ("postgres://", "postgresql://"):
+        if url.startswith(prefix):
+            return url.replace(prefix, "postgresql+psycopg2://", 1)
     return url
 
 

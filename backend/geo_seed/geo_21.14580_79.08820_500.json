@@ -1,0 +1,10 @@
+{
+  "node_density": 950.0,
+  "poi_count": 120.0,
+  "demand_anchor_count": 91.0,
+  "competition_density": 0.0,
+  "road_width": 18.0,
+  "dist_to_bank": 46.5,
+  "osm_cache_hit": true,
+  "source": "imported_overpass_nagpur_snapshot"
+}

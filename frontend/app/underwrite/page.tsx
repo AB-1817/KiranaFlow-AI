@@ -124,6 +124,7 @@ export default function Home() {
   const [inventoryDays, setInventoryDays] = useState(15)
   const [receivableDays, setReceivableDays] = useState(3)
   const [payableDays, setPayableDays] = useState(10)
+  const [storeCategory, setStoreCategory] = useState('Balanced')
   const [lat, setLat] = useState('')
   const [lon, setLon] = useState('')
   const [consentGranted, setConsentGranted] = useState(true)
@@ -171,7 +172,12 @@ export default function Home() {
           paymentReceipt: paymentReceipt?.file || null,
           apiKey: authToken || null,
           consentGranted,
+          storeCategory,
           consentId: `dpdp_web_${Date.now()}`,
+          // The token counts only when every store photo came from the in-app camera.
+          captureToken: storePhotos.every(p => p.captureToken)
+            ? storePhotos[storePhotos.length - 1]?.captureToken
+            : undefined,
         }
       )
       saveAssessment(res)
@@ -205,6 +211,7 @@ export default function Home() {
 
   return (
     <div className="max-w-[1800px] mx-auto px-4 sm:px-6 py-6">
+      <h1 className="sr-only">Underwrite a store</h1>
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
 
         {/* ── LEFT: Upload Panel ── */}
@@ -218,6 +225,7 @@ export default function Home() {
             inventoryDays={inventoryDays} setInventoryDays={setInventoryDays}
             receivableDays={receivableDays} setReceivableDays={setReceivableDays}
             payableDays={payableDays} setPayableDays={setPayableDays}
+            storeCategory={storeCategory} setStoreCategory={setStoreCategory}
             showFraudSummary={!!result}
             duplicateDetected={Boolean(result?.duplicate_detected || result?.fraud_flags?.some(flag => flag.toLowerCase().includes('duplicate')))}
             hasMetadataWarning={result?.fraud_flags?.some(flag => flag.toLowerCase().includes('metadata_stripped_suspicious')) ?? false}
@@ -300,6 +308,9 @@ export default function Home() {
                   </span>
                 )}
               </div>
+              {errorDetail?.borrower_explanation?.map(line => (
+                <p key={line} className="text-sm text-slate-300 pl-8">{line}</p>
+              ))}
               {errorDetail?.reason_codes && errorDetail.reason_codes.length > 0 && (
                 <div className="flex flex-wrap gap-1.5 pl-8">
                   {errorDetail.reason_codes.map(code => (

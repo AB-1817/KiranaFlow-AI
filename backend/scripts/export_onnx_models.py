@@ -37,25 +37,25 @@ def export_yolo_to_onnx(pt_path: Path, onnx_path: Path) -> Path:
     return onnx_path
 
 
-def export_siglip_vision_to_onnx(onnx_path: Path, npz_path: Path) -> None:
+def export_siglip_prompts(npz_path: Path):
+    """Write the prompt embeddings. Needs only the text tower, so prompts can change without a new ONNX file."""
     import torch
-    import torch.nn as nn
     from transformers.models.siglip import SiglipModel, SiglipProcessor
 
-    from gatekeeper import NEGATIVE_PROMPTS, SIGLIP_MODEL_ID, STORE_PROMPTS, _extract_tensor
+    from gatekeeper import ARTIFICIAL_PROMPTS, NEGATIVE_PROMPTS, SIGLIP_MODEL_ID, STORE_PROMPTS, _extract_tensor
 
     processor = SiglipProcessor.from_pretrained(SIGLIP_MODEL_ID, local_files_only=True, use_fast=False)
     model = SiglipModel.from_pretrained(SIGLIP_MODEL_ID, local_files_only=True)
     model.eval()
 
-    prompts = STORE_PROMPTS + [p for p, _ in NEGATIVE_PROMPTS]
-    neg_codes = np.array([code for _, code in NEGATIVE_PROMPTS])
-    text_inputs = processor(text=prompts, padding="max_length", truncation=True, return_tensors="pt")
+    def embed(prompts):
+        inputs = processor(text=prompts, padding="max_length", truncation=True, return_tensors="pt")
+        out = _extract_tensor(model.get_text_features(**inputs))
+        return (out / out.norm(p=2, dim=-1, keepdim=True)).cpu().numpy().astype(np.float32)
 
     with torch.no_grad():
-        txt_raw = model.get_text_features(**text_inputs)
-        text_embeds = _extract_tensor(txt_raw)
-        text_embeds = (text_embeds / text_embeds.norm(p=2, dim=-1, keepdim=True)).cpu().numpy().astype(np.float32)
+        text_embeds = embed(STORE_PROMPTS + [p for p, _ in NEGATIVE_PROMPTS])
+        artificial_embeds = embed([p for p, _ in ARTIFICIAL_PROMPTS])
         logit_scale = float(model.logit_scale.exp().item())
         logit_bias = float(model.logit_bias.item())
 
@@ -63,11 +63,22 @@ def export_siglip_vision_to_onnx(onnx_path: Path, npz_path: Path) -> None:
         npz_path,
         text_embeds=text_embeds,
         n_store=np.array([len(STORE_PROMPTS)], dtype=np.int32),
-        neg_codes=neg_codes,
+        neg_codes=np.array([code for _, code in NEGATIVE_PROMPTS]),
+        artificial_embeds=artificial_embeds,
+        artificial_codes=np.array([code for _, code in ARTIFICIAL_PROMPTS]),
         logit_scale=np.array([logit_scale], dtype=np.float32),
         logit_bias=np.array([logit_bias], dtype=np.float32),
     )
     print(f"Saved SigLIP prompt bank: {npz_path} ({npz_path.stat().st_size:,} bytes)")
+    return model
+
+
+def export_siglip_vision_to_onnx(onnx_path: Path, npz_path: Path) -> None:
+    import torch
+    import torch.nn as nn
+    from transformers.models.siglip import SiglipModel
+
+    model = export_siglip_prompts(npz_path)
 
     class _SiglipImageTower(nn.Module):
         def __init__(self, siglip: SiglipModel):

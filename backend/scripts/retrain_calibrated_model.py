@@ -35,7 +35,8 @@ from calibration import OUTCOME_STATUS_SCORES
 from db import get_session_factory
 from fusion_engine import _build_feature_row
 from gatekeeper import evaluate_single_image, precheck_batch_integrity
-from models_db import Assessment, LoanOutcome
+from field_study import VERIFIED_METHODS
+from models_db import Assessment, FieldRecord, LoanOutcome
 from vision import FMCG_CATEGORY_PRICE_BANDS, extract_vision_features
 
 FMCG_CLASSES: List[str] = [
@@ -119,16 +120,34 @@ def export_outcomes_training_dataframe(min_rows: int = 20) -> pd.DataFrame:
             .all()
         )
         records: List[Dict[str, Any]] = []
+        # Held-out field stores measure accuracy, so nothing about them may train a model.
+        held_out = {a for (a,) in db.query(FieldRecord.assessment_id).filter(FieldRecord.holdout.is_(True)).all()}
+        held_out_stores = {
+            (r.tenant_id, r.store_ref) for r in db.query(FieldRecord).filter(FieldRecord.holdout.is_(True)).all()
+        }
+        used = set()
         for outcome, asm in rows:
+            if asm.id in held_out or (asm.tenant_id, asm.external_ref_id) in held_out_stores:
+                continue
+            used.add(asm.id)
             payload = dict(asm.payload_json or {})
             vf = payload.get("vision_features") or {}
             gf = payload.get("geo_features") or {}
-            feats = _build_feature_row(None, vf, gf)
+            # Use the inputs saved at assessment time; older rows are rebuilt (several features are lost).
+            saved = (payload.get("model_estimate") or {}).get("features")
+            feats = dict(saved) if saved else _build_feature_row(None, vf, gf)
             feats["observed_monthly_revenue"] = float(outcome.observed_monthly_revenue)
             feats["repayment_ratio"] = float(
                 OUTCOME_STATUS_SCORES.get(outcome.outcome_status, outcome.repayment_ratio)
             )
             records.append(feats)
+
+        for field in db.query(FieldRecord).filter(FieldRecord.holdout.is_(False)).all():
+            if field.assessment_id in used or field.verification_method not in VERIFIED_METHODS or not field.features_json:
+                continue
+            records.append(
+                {**field.features_json, "observed_monthly_revenue": field.verified_monthly_sales, "repayment_ratio": 1.0}
+            )
 
         df = pd.DataFrame(records)
         if len(df) < min_rows:

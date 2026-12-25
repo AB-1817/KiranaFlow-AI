@@ -1,0 +1,11 @@
+# Test and model-export tools. Not needed in the production image.
+-r requirements.txt
+pytest>=8.0
+playwright>=1.45
+torch>=2.3
+ultralytics>=8.2
+transformers>=4.40,<5
+onnx>=1.16
+sentencepiece>=0.2
+protobuf>=4.25
+opencv-python>=4.9.0,<5  # pulled by ultralytics; keep in step with the headless pin

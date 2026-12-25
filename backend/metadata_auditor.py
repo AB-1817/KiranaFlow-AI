@@ -18,6 +18,9 @@ from PIL.ExifTags import GPSTAGS, TAGS
 
 logger = logging.getLogger("kiranaflow.metadata_auditor")
 
+# Below the 0.80 trust needed for auto-approval: a human still reviews live captures.
+LIVE_CAPTURE_TRUST_CAP = 0.75
+
 _SUSPICIOUS_FILENAME_TOKENS = (
     "screenshot",
     "screen_shot",
@@ -214,6 +217,7 @@ def verify_location(
     declared_lon: Optional[float],
     original_filename: Optional[str] = None,
     stale_hours: float = 48.0,
+    live_capture: bool = False,
 ) -> Dict[str, Any]:
     """Audit single image EXIF GPS, timestamps, camera tags, and filename provenance.
 
@@ -255,7 +259,9 @@ def verify_location(
 
     # 3. Screenshot / re-encoded heuristic when EXIF is absent
     dims = (meta["width"], meta["height"])
-    if not has_any_exif and (dims in _COMMON_SCREEN_SIZES or (meta["format"] == "PNG" and not make and not model)):
+    # In-app camera frames never carry EXIF and often use screen-like sizes.
+    live_frame = live_capture and not has_any_exif
+    if not has_any_exif and not live_frame and (dims in _COMMON_SCREEN_SIZES or (meta["format"] == "PNG" and not make and not model)):
         flags.append("POSSIBLE_SCREENSHOT_OR_REENCODED")
         confidence = min(confidence, 0.55)
 
@@ -270,7 +276,10 @@ def verify_location(
             confidence = min(confidence, 0.40)
 
     # 5. EXIF existence + GPS validation
-    if not has_any_exif:
+    if live_frame:
+        flags.append("live_capture_unverified")
+        confidence = min(confidence, LIVE_CAPTURE_TRUST_CAP)
+    elif not has_any_exif:
         flags.append("metadata_stripped_suspicious")
         confidence = min(confidence, 0.60)
     elif image_coords is None:
@@ -308,15 +317,19 @@ def audit_image_batch(
     declared_lat: Optional[float],
     declared_lon: Optional[float],
     original_filenames: Optional[List[str]] = None,
+    live_capture: bool = False,
 ) -> Dict[str, Any]:
     """Run EXIF, GPS, timestamp, filename, and camera consistency checks across all store photos."""
     results: List[Dict[str, Any]] = []
     all_flags: List[str] = []
     min_confidence = 1.0
+    # A capture token counts only together with a browser location.
+    has_location = declared_lat is not None and declared_lon is not None
+    live_capture = live_capture and has_location
 
-    if declared_lat is None or declared_lon is None:
+    if not has_location:
+        # Missing, not contradictory: lowers confidence (see api.py), not trust.
         all_flags.append("no_gps_provided")
-        min_confidence = min(min_confidence, 0.85)
 
     camera_devices: Set[Tuple[str, str]] = set()
     timestamps: List[datetime] = []
@@ -329,7 +342,9 @@ def audit_image_batch(
             else None
         )
         try:
-            r = verify_location(path, declared_lat, declared_lon, original_filename=orig_name)
+            r = verify_location(
+                path, declared_lat, declared_lon, original_filename=orig_name, live_capture=live_capture
+            )
         except Exception as e:
             logger.warning(f"audit_image_batch error on {path}: {e}")
             r = {
@@ -378,7 +393,7 @@ def audit_image_batch(
 
     # If every single photo in the batch has stripped EXIF, prevent dilution
     if image_paths and stripped_count == len(image_paths):
-        min_confidence = min(min_confidence, 0.55)
+        min_confidence = min(min_confidence, LIVE_CAPTURE_TRUST_CAP if live_capture else 0.55)
 
     unique_flags = sorted(set(all_flags))
     hard_fraud_veto = any(

@@ -16,11 +16,12 @@ from datetime import datetime, timedelta, timezone
 from typing import Callable, Deque, Dict, FrozenSet, Iterable, List, Optional, Tuple
 import json
 
-from cryptography.fernet import Fernet
+from cryptography.fernet import Fernet, MultiFernet
 from fastapi import Depends, Header, HTTPException, Request
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
+from app_config import is_local_env
 from db import get_db
 from models_db import ApiKey, AuditLog, OperatorUser, RateLimitEvent, Tenant, UsageEvent
 
@@ -88,21 +89,26 @@ def hash_secret(secret: str) -> str:
     return hashlib.sha256(secret.encode("utf-8")).hexdigest()
 
 
-def _get_fernet() -> Fernet:
+def _fernet_for(master: str) -> Fernet:
+    return Fernet(base64.urlsafe_b64encode(hashlib.sha256(master.encode("utf-8")).digest()))
+
+
+def _get_fernet() -> MultiFernet:
+    """Encrypts with the current master key; also decrypts with the previous one during rotation."""
     master = os.getenv("KIRANAFLOW_MASTER_KEY", "").strip()
     if not master:
-        if os.getenv("ENVIRONMENT", "").lower() == "production":
-            raise RuntimeError("KIRANAFLOW_MASTER_KEY must be set in production")
+        if not is_local_env():
+            raise RuntimeError("KIRANAFLOW_MASTER_KEY must be set outside local development")
         master = "kiranaflow-local-dev-master-key-do-not-use-in-prod"
-    digest = hashlib.sha256(master.encode("utf-8")).digest()
-    return Fernet(base64.urlsafe_b64encode(digest))
+    previous = os.getenv("KIRANAFLOW_MASTER_KEY_PREVIOUS", "").strip()
+    return MultiFernet([_fernet_for(key) for key in (master, previous) if key])
 
 
 def _get_jwt_secret() -> bytes:
     secret = os.getenv("KIRANAFLOW_JWT_SECRET", "").strip() or os.getenv("KIRANAFLOW_MASTER_KEY", "").strip()
     if not secret:
-        if os.getenv("ENVIRONMENT", "").lower() == "production":
-            raise RuntimeError("KIRANAFLOW_JWT_SECRET or KIRANAFLOW_MASTER_KEY must be set in production")
+        if not is_local_env():
+            raise RuntimeError("KIRANAFLOW_JWT_SECRET or KIRANAFLOW_MASTER_KEY must be set outside local development")
         secret = "kiranaflow-local-dev-jwt-secret-do-not-use-in-prod"
     return secret.encode("utf-8")
 
@@ -137,7 +143,15 @@ def _b64url_decode(val: str) -> bytes:
     return base64.urlsafe_b64decode((val + pad).encode("ascii"))
 
 
-def create_operator_jwt(user: OperatorUser, ttl_seconds: int = 8 * 3600) -> str:
+def operator_session_seconds() -> int:
+    try:
+        minutes = int(os.getenv("OPERATOR_SESSION_MINUTES", "") or 60)
+    except ValueError:
+        minutes = 60
+    return max(5, min(minutes, 8 * 60)) * 60
+
+
+def create_operator_jwt(user: OperatorUser, ttl_seconds: Optional[int] = None) -> str:
     """Issue signed HS256 JWT for authenticated enterprise dashboard operators."""
     now = int(time.time())
     header = {"alg": "HS256", "typ": "JWT"}
@@ -147,7 +161,7 @@ def create_operator_jwt(user: OperatorUser, ttl_seconds: int = 8 * 3600) -> str:
         "role": user.role,
         "tenant_id": user.tenant_id,
         "iat": now,
-        "exp": now + max(60, int(ttl_seconds)),
+        "exp": now + max(60, int(ttl_seconds or operator_session_seconds())),
     }
     signing_input = (
         f"{_b64url_encode(json.dumps(header, separators=(',', ':')).encode('utf-8'))}."
@@ -168,7 +182,12 @@ def decode_operator_jwt(token: str) -> Dict[str, object]:
         provided_sig = _b64url_decode(parts[2])
     except Exception:
         raise HTTPException(401, {"error": "INVALID_TOKEN", "message": "Malformed token signature."})
-    if not hmac.compare_digest(expected_sig, provided_sig):
+    previous = os.getenv("KIRANAFLOW_JWT_SECRET_PREVIOUS", "").strip()
+    valid = hmac.compare_digest(expected_sig, provided_sig) or bool(
+        previous
+        and hmac.compare_digest(hmac.new(previous.encode("utf-8"), signing_input, hashlib.sha256).digest(), provided_sig)
+    )
+    if not valid:
         raise HTTPException(401, {"error": "INVALID_TOKEN", "message": "Invalid token signature."})
     try:
         claims = json.loads(_b64url_decode(parts[1]).decode("utf-8"))
@@ -239,8 +258,11 @@ def verify_webhook_signature(
     return hmac.compare_digest(expected_sig, parts["v1"])
 
 
+MAX_RATE_WINDOW_SECONDS = 3600
+
+
 class SlidingWindowRateLimiter:
-    """Thread-safe 60-second sliding-window rate limiter (DB-backed for multi-worker scale, memory fallback)."""
+    """Thread-safe sliding-window rate limiter (DB-backed for multi-worker scale, memory fallback)."""
 
     def __init__(self, clock: Callable[[], float] = time.time):
         self._lock = threading.Lock()
@@ -248,18 +270,20 @@ class SlidingWindowRateLimiter:
         self._clock = clock
 
     def check_and_record(
-        self, key_id: str, limit_rpm: int, db: Optional[Session] = None
+        self, key_id: str, limit_rpm: int, db: Optional[Session] = None, window_seconds: int = 60
     ) -> Tuple[bool, int, int]:
         """Return (allowed, remaining, retry_after_seconds)."""
         limit = max(int(limit_rpm), 1)
         now = float(self._clock())
-        cutoff = now - 60.0
+        window = float(window_seconds)
+        cutoff = now - window
 
         if db is not None and os.getenv("RATE_LIMIT_BACKEND", "db").lower() != "memory":
             try:
-                db.query(RateLimitEvent).filter(RateLimitEvent.created_epoch <= cutoff).delete(
-                    synchronize_session=False
-                )
+                # Windows differ per bucket, so only purge events older than the longest one.
+                db.query(RateLimitEvent).filter(
+                    RateLimitEvent.created_epoch <= now - MAX_RATE_WINDOW_SECONDS
+                ).delete(synchronize_session=False)
                 recent_rows = (
                     db.query(RateLimitEvent.created_epoch)
                     .filter(RateLimitEvent.key_id == key_id, RateLimitEvent.created_epoch > cutoff)
@@ -268,7 +292,7 @@ class SlidingWindowRateLimiter:
                 )
                 if len(recent_rows) >= limit:
                     oldest = float(recent_rows[0][0])
-                    retry_after = max(1, int(math.ceil(60.0 - (now - oldest))))
+                    retry_after = max(1, int(math.ceil(window - (now - oldest))))
                     db.commit()
                     return False, 0, retry_after
 
@@ -285,12 +309,20 @@ class SlidingWindowRateLimiter:
                 q.popleft()
 
             if len(q) >= limit:
-                retry_after = max(1, int(math.ceil(60.0 - (now - q[0]))))
+                retry_after = max(1, int(math.ceil(window - (now - q[0]))))
                 return False, 0, retry_after
 
             q.append(now)
             remaining = max(0, limit - len(q))
             return True, remaining, 0
+
+    def clear(self, key_id: str, db: Optional[Session] = None) -> None:
+        """Forget one bucket, e.g. after a successful login."""
+        with self._lock:
+            self._buckets.pop(key_id, None)
+        if db is not None:
+            db.query(RateLimitEvent).filter(RateLimitEvent.key_id == key_id).delete(synchronize_session=False)
+            db.commit()
 
     def reset(self, db: Optional[Session] = None) -> None:
         with self._lock:
@@ -432,7 +464,7 @@ def verify_admin_token(x_admin_token: Optional[str]) -> bool:
         return False
     expected = os.getenv("KIRANAFLOW_ADMIN_TOKEN", "").strip()
     if not expected:
-        if os.getenv("ENVIRONMENT", "").lower() == "production":
+        if not is_local_env():
             return False
         expected = "kf_admin_dev_token"
     return hmac.compare_digest(x_admin_token.strip(), expected)
@@ -465,6 +497,9 @@ def authenticate_api_key(
             user = db.query(OperatorUser).filter(OperatorUser.id == user_id).first()
             if user is None or not user.is_active:
                 raise HTTPException(401, {"error": "OPERATOR_INACTIVE", "message": "User account disabled or missing."})
+            changed = _ensure_utc(user.password_changed_at)
+            if changed is not None and int(claims.get("iat") or 0) < int(changed.timestamp()):
+                raise HTTPException(401, {"error": "TOKEN_EXPIRED", "message": "Password changed. Sign in again."})
 
             tenant_id_hdr = request.headers.get("X-Tenant-Id")
             if user.role == "platform_admin":

@@ -20,6 +20,7 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 import api  # noqa: E402
+from underwriting import paths, pipeline  # noqa: E402
 import assessment_service  # noqa: E402
 import db as db_mod  # noqa: E402
 import gatekeeper  # noqa: E402
@@ -43,8 +44,8 @@ def isolate_b2b_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     thumbs_dir = temp_uploads / "_report_thumbs"
     temp_uploads.mkdir(parents=True, exist_ok=True)
     thumbs_dir.mkdir(parents=True, exist_ok=True)
-    monkeypatch.setattr(api, "TEMP_UPLOADS_DIR", temp_uploads)
-    monkeypatch.setattr(api, "REPORT_THUMBS_DIR", thumbs_dir)
+    monkeypatch.setattr(paths, "TEMP_UPLOADS_DIR", temp_uploads)
+    monkeypatch.setattr(paths, "REPORT_THUMBS_DIR", thumbs_dir)
     monkeypatch.setattr(osm_cache, "_CACHE_DIR", tmp_path / "osm_cache")
     monkeypatch.setattr(geoutils, "OSMNX_AVAILABLE", False)
 
@@ -59,7 +60,7 @@ def isolate_b2b_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         coco_fn=lambda _: [],
     )
     monkeypatch.setattr(
-        api,
+        pipeline,
         "extract_vision_features",
         lambda paths: {
             "shelf_density_index": 0.68,
@@ -94,7 +95,7 @@ def isolate_b2b_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         },
     )
     monkeypatch.setattr(
-        api,
+        pipeline,
         "audit_image_batch",
         lambda paths, claimed_lat=None, claimed_lon=None, original_filenames=None: {
             "overall_confidence": 0.95,
@@ -396,7 +397,7 @@ def test_idempotency_cross_broker_duplicate_fraud_and_sandbox_isolation(tmp_path
 
 def test_async_webhook_hmac_pdf_override_csv_and_dpdp_ttl(tmp_path: Path):
     client = TestClient(api.app)
-    _, key_data = _provision_tenant_and_key(
+    proposal_tenant_id, key_data = _provision_tenant_and_key(
         client,
         name="Async NBFC",
         quota=25,
@@ -455,7 +456,7 @@ def test_async_webhook_hmac_pdf_override_csv_and_dpdp_ttl(tmp_path: Path):
     assert pj["recommended_loan_amount"] > 0
 
     # Verify raw temp upload directory was wiped immediately (DPDP compliance)
-    assert not (api.TEMP_UPLOADS_DIR / f"v1_{asm_id}").exists()
+    assert not (paths.TEMP_UPLOADS_DIR / f"v1_{asm_id}").exists()
 
     # Verify HMAC-SHA256 webhook signature
     assert len(deliveries) >= 1
@@ -471,19 +472,40 @@ def test_async_webhook_hmac_pdf_override_csv_and_dpdp_ttl(tmp_path: Path):
     assert pdf_resp.content.startswith(b"%PDF-")
 
     # Override assessment decision & inspect immutable audit log + CSV usage export
-    ov = client.post(
-        f"/v1/assessments/{asm_id}/override",
+    proposal = client.post(
+        f"/v1/assessments/{asm_id}/override-requests",
         json={"decision_status": "MANUAL_REVIEW", "notes": "Branch manager requested site visit"},
         headers=hdr,
     )
-    assert ov.status_code == 200
+    assert proposal.status_code == 201, proposal.text
+    created = client.post(
+        "/v1/auth/users",
+        headers=ADMIN_HEADERS,
+        json={
+            "email": "checker@async-nbfc.in",
+            "full_name": "Checker One",
+            "password": "StrongPassword!123",
+            "role": "senior_underwriter",
+            "tenant_id": proposal_tenant_id,
+        },
+    )
+    assert created.status_code == 201, created.text
+    login = client.post(
+        "/v1/auth/login", json={"email": "checker@async-nbfc.in", "password": "StrongPassword!123"}
+    )
+    ov = client.post(
+        f"/v1/override-requests/{proposal.json()['request_id']}/review",
+        json={"action": "approve", "review_notes": "Site visit confirmed"},
+        headers={"Authorization": f"Bearer {login.json()['access_token']}"},
+    )
+    assert ov.status_code == 200, ov.text
     assert ov.json()["decision_status"] == "MANUAL_REVIEW"
 
     logs = client.get("/v1/audit-logs", headers=hdr).json()["audit_logs"]
     actions = {log["action"] for log in logs}
     assert "assessment.completed" in actions
     assert "webhook.delivered" in actions
-    assert "assessment.override" in actions
+    assert "assessment.override_approved" in actions
 
     csv_resp = client.get("/v1/usage?format=csv", headers=hdr)
     assert csv_resp.status_code == 200
@@ -512,9 +534,9 @@ def test_async_webhook_hmac_pdf_override_csv_and_dpdp_ttl(tmp_path: Path):
     assert rej.json()["recommended_loan_amount"] == 0
 
     # DPDP TTL purge clears stale temp uploads & aged thumbnails
-    stale_dir = api.TEMP_UPLOADS_DIR / "stale_session_dir"
+    stale_dir = paths.TEMP_UPLOADS_DIR / "stale_session_dir"
     stale_dir.mkdir(parents=True, exist_ok=True)
-    stale_thumb = api.REPORT_THUMBS_DIR / "old_thumb.jpg"
+    stale_thumb = paths.REPORT_THUMBS_DIR / "old_thumb.jpg"
     stale_thumb.write_bytes(b"old")
     old_ts = time.time() - 7200
     os.utime(stale_dir, (old_ts, old_ts))

@@ -18,6 +18,7 @@ import {
   revokeApiKey,
 } from '@/lib/api'
 import { loadB2BCredentials, saveB2BCredentials } from '@/lib/store'
+import OperatorSecurity from '@/components/OperatorSecurity'
 import { ApiKeyInfo, OperatorUserInfo, TenantInfo, UsageMetricsResponse, WebhookInfo } from '@/types'
 
 const ALL_SCOPES = [
@@ -103,6 +104,7 @@ export default function ConsolePage() {
   const [opRole, setOpRole] = useState('credit_analyst')
   const [loginEmail, setLoginEmail] = useState('')
   const [loginPassword, setLoginPassword] = useState('')
+  const [loginCode, setLoginCode] = useState('')
   const [activeOperatorEmail, setActiveOperatorEmail] = useState('')
   const [activeOperatorRole, setActiveOperatorRole] = useState('')
   const [statusMsg, setStatusMsg] = useState<string | null>(null)
@@ -121,8 +123,11 @@ export default function ConsolePage() {
         setKeys(ks)
         const usrs = await listOperatorUsers(tok, targetTid || undefined, k || undefined).catch(() => [])
         setOperators(usrs)
-      } catch {
-        // Admin/key list may fail if credentials empty/invalid
+      } catch (err: any) {
+        setTenants([])
+        setKeys([])
+        setOperators([])
+        setErrMsg(err.message || 'Could not load tenants and keys')
       }
     }
     if (k) {
@@ -144,20 +149,19 @@ export default function ConsolePage() {
 
   useEffect(() => {
     const creds = loadB2BCredentials()
-    setAdminToken(creds.adminToken)
     setApiKey(creds.apiKey)
     setSelectedTenantId(creds.tenantId)
     setActiveOperatorEmail(creds.operatorEmail || '')
     setActiveOperatorRole(creds.operatorRole || '')
-    refreshPortalData(creds.adminToken, creds.apiKey, creds.tenantId).finally(() => setMounted(true))
+    refreshPortalData('', creds.apiKey, creds.tenantId).finally(() => setMounted(true))
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
   if (!mounted) return null
 
   const saveCredentials = async (tok: string, k: string, tid = selectedTenantId) => {
-    saveB2BCredentials({ adminToken: tok, apiKey: k, tenantId: tid })
-    setStatusMsg('Saved active B2B credentials to workstation.')
+    saveB2BCredentials({ apiKey: k, tenantId: tid })
+    setStatusMsg('API key kept for this browser tab only. The admin token is not stored.')
     await refreshPortalData(tok, k, tid)
   }
 
@@ -276,7 +280,7 @@ export default function ConsolePage() {
     setErrMsg(null)
     setStatusMsg(null)
     try {
-      const res = await loginOperator(loginEmail.trim(), loginPassword)
+      const res = await loginOperator(loginEmail.trim(), loginPassword, loginCode.trim())
       saveB2BCredentials({
         operatorToken: res.access_token,
         operatorEmail: res.user.email,
@@ -286,6 +290,7 @@ export default function ConsolePage() {
       setActiveOperatorEmail(res.user.email)
       setActiveOperatorRole(res.user.role)
       setLoginPassword('')
+      setLoginCode('')
       setStatusMsg(`Signed in as ${res.user.email} (${res.user.role})`)
     } catch (err: any) {
       setErrMsg(err.message || 'Operator login failed')
@@ -305,11 +310,12 @@ export default function ConsolePage() {
     <div className="max-w-[1800px] mx-auto px-4 sm:px-6 py-6 space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-xl font-bold text-slate-100 tracking-tight">B2B Developer &amp; Lender Console</h2>
+          <h1 className="text-xl font-bold text-slate-100 tracking-tight">B2B Developer &amp; Lender Console</h1>
           <p className="text-sm text-slate-500 mt-0.5">
             Provision tenants, mint SHA-256 API keys (<code className="mono">kf_live_</code> / <code className="mono">kf_test_</code>), monitor metered quota &amp; webhooks
           </p>
         </div>
+        <a href="/collect" className="btn-secondary text-xs">Field collection</a>
         <a
           href={`${API_BASE_URL}/docs`}
           target="_blank"
@@ -346,6 +352,7 @@ export default function ConsolePage() {
           </div>
           <input
             type="password"
+            aria-label="Platform admin token"
             value={adminToken}
             onChange={e => setAdminToken(e.target.value)}
             placeholder="kf_admin_..."
@@ -357,6 +364,7 @@ export default function ConsolePage() {
           <div className="flex gap-2">
             <input
               type="password"
+              aria-label="API key"
               value={apiKey}
               onChange={e => setApiKey(e.target.value)}
               placeholder="kf_live_... or kf_test_..."
@@ -380,19 +388,20 @@ export default function ConsolePage() {
           <input
             type="text"
             required
+            aria-label="Organization name"
             placeholder="Organization Name (e.g. FinBridge NBFC)"
             value={tenantName}
             onChange={e => setTenantName(e.target.value)}
             className="input text-xs py-2"
           />
           <div className="grid grid-cols-3 gap-2">
-            <select value={bizType} onChange={e => setBizType(e.target.value)} className="input text-xs py-2">
+            <select aria-label="Business type" value={bizType} onChange={e => setBizType(e.target.value)} className="input text-xs py-2">
               <option value="broker">broker</option>
               <option value="dsa">dsa</option>
               <option value="nbfc">nbfc</option>
               <option value="fintech">fintech</option>
             </select>
-            <select value={planTier} onChange={e => setPlanTier(e.target.value)} className="input text-xs py-2">
+            <select aria-label="Plan tier" value={planTier} onChange={e => setPlanTier(e.target.value)} className="input text-xs py-2">
               <option value="sandbox">sandbox</option>
               <option value="starter">starter</option>
               <option value="growth">growth</option>
@@ -401,6 +410,7 @@ export default function ConsolePage() {
             <input
               type="number"
               min={1}
+              aria-label="Monthly quota"
               value={quota}
               onChange={e => setQuota(Number(e.target.value))}
               className="input text-xs py-2 mono"
@@ -416,6 +426,7 @@ export default function ConsolePage() {
           <div className="flex flex-wrap items-center justify-between gap-2">
             <p className="title">2. Mint API Key (Shown Once)</p>
             <select
+              aria-label="Tenant"
               value={selectedTenantId}
               onChange={e => setSelectedTenantId(e.target.value)}
               className="input text-xs py-1.5 w-64"
@@ -429,12 +440,13 @@ export default function ConsolePage() {
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
             <input
               type="text"
+              aria-label="Key label"
               value={keyName}
               onChange={e => setKeyName(e.target.value)}
               placeholder="Key Label"
               className="input text-xs py-2"
             />
-            <select value={keyEnv} onChange={e => setKeyEnv(e.target.value as any)} className="input text-xs py-2">
+            <select aria-label="Key environment" value={keyEnv} onChange={e => setKeyEnv(e.target.value as any)} className="input text-xs py-2">
               <option value="live">live (kf_live_ billed)</option>
               <option value="test">test (kf_test_ sandbox)</option>
             </select>
@@ -442,6 +454,7 @@ export default function ConsolePage() {
               type="number"
               min={1}
               max={10000}
+              aria-label="Requests per minute"
               value={keyRpm}
               onChange={e => setKeyRpm(Number(e.target.value))}
               className="input text-xs py-2 mono"
@@ -597,6 +610,7 @@ export default function ConsolePage() {
           <form onSubmit={handleRegisterWebhook} className="flex gap-2">
             <input
               type="url"
+              aria-label="Webhook URL"
               placeholder="https://los.yourcompany.com/webhooks/kiranaflow"
               value={whUrl}
               onChange={e => setWhUrl(e.target.value)}
@@ -678,6 +692,7 @@ export default function ConsolePage() {
               type="email"
               required
               placeholder="analyst@lender.in"
+              aria-label="Sign-in email"
               value={loginEmail}
               onChange={e => setLoginEmail(e.target.value)}
               className="input text-xs py-2"
@@ -686,13 +701,24 @@ export default function ConsolePage() {
               type="password"
               required
               placeholder="Password"
+              aria-label="Sign-in password"
               value={loginPassword}
               onChange={e => setLoginPassword(e.target.value)}
               className="input text-xs py-2"
             />
+            <input
+              inputMode="numeric"
+              aria-label="Authenticator code, if set up"
+              placeholder="Authenticator code (if set up)"
+              value={loginCode}
+              onChange={e => setLoginCode(e.target.value)}
+              className="input text-xs py-2 mono"
+            />
           </div>
           <button type="submit" className="btn-primary text-xs px-4 py-2">Sign In Operator</button>
         </form>
+
+        <OperatorSecurity sessionToken={activeOperatorEmail ? loadB2BCredentials().operatorToken || '' : ''} />
 
         <form onSubmit={handleCreateOperator} className="card p-5 space-y-3">
           <p className="title">Provision Team RBAC User</p>
@@ -701,6 +727,7 @@ export default function ConsolePage() {
               type="text"
               required
               placeholder="Full Name"
+              aria-label="New operator full name"
               value={opName}
               onChange={e => setOpName(e.target.value)}
               className="input text-xs py-2"
@@ -709,6 +736,7 @@ export default function ConsolePage() {
               type="email"
               required
               placeholder="Email address"
+              aria-label="New operator email"
               value={opEmail}
               onChange={e => setOpEmail(e.target.value)}
               className="input text-xs py-2"
@@ -718,11 +746,12 @@ export default function ConsolePage() {
               required
               minLength={8}
               placeholder="Password (min 8 chars)"
+              aria-label="New operator password"
               value={opPassword}
               onChange={e => setOpPassword(e.target.value)}
               className="input text-xs py-2"
             />
-            <select value={opRole} onChange={e => setOpRole(e.target.value)} className="input text-xs py-2">
+            <select aria-label="New operator role" value={opRole} onChange={e => setOpRole(e.target.value)} className="input text-xs py-2">
               <option value="viewer">viewer</option>
               <option value="credit_analyst">credit_analyst (Maker)</option>
               <option value="senior_underwriter">senior_underwriter (Checker)</option>

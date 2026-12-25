@@ -8,6 +8,9 @@ import {
   PolarAngleAxis, PolarRadiusAxis,
 } from 'recharts'
 import InnovationsPanel from './InnovationsPanel'
+import ApplicantReasons from '@/components/ApplicantReasons'
+import Link from 'next/link'
+import LoanSizingPanel from './LoanSizingPanel'
 import { downloadReport } from '@/lib/api'
 
 interface Props {
@@ -276,13 +279,20 @@ export default function ResultsPanel({ result, apiKey }: Props) {
         </div>
       </div>
 
+      <ApplicantReasons reasons={result.borrower_explanation} />
+
+      {result.site_visit_required && (
+        <p className="card p-4 text-sm text-amber-400">
+          Site visit needed. This cannot be approved until an officer photographs the shop on the{' '}
+          <Link href="/visit" className="underline">Site Visit</Link> page.
+        </p>
+      )}
+      <LoanSizingPanel key={result.session_id} result={result} apiKey={apiKey} />
+
       {/* ── Vision Intelligence ── */}
       <div className="card p-5">
         <div className="flex items-center justify-between mb-4">
           <p className="label">Vision Intelligence — YOLO Analysis</p>
-          {vf.demo_mode && (
-            <span className="badge badge-demo text-[9px]">Demo Mode</span>
-          )}
         </div>
 
         {/* Top stats */}
@@ -433,7 +443,10 @@ export default function ResultsPanel({ result, apiKey }: Props) {
         </div>
       )}
 
-      {/* ── SHAP Explainability ── */}
+      {/* ── SHAP Explainability: comparison model only, not used for the loan ── */}
+      <p className="text-xs text-slate-500">
+        The chart below explains a comparison model. It does not set the loan amount.
+      </p>
       <div className="card p-5">
         <div className="flex items-center justify-between mb-4">
           <p className="label">Model Explainability — Feature Contributions</p>

@@ -4,6 +4,12 @@ import { useState, useEffect, useRef } from 'react'
 import { MapContainer, Marker, TileLayer, Circle, useMap, useMapEvents } from 'react-leaflet'
 import L from 'leaflet'
 
+// OpenStreetMap's public tiles suit light use only; point these at a paid provider for real traffic.
+const TILE_URL = process.env.NEXT_PUBLIC_MAP_TILE_URL || 'https://tile.openstreetmap.org/{z}/{x}/{y}.png'
+const TILE_ATTRIBUTION =
+  process.env.NEXT_PUBLIC_MAP_TILE_ATTRIBUTION ||
+  '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+
 interface Props {
   lat: number
   lon: number
@@ -96,8 +102,8 @@ export default function LocationPickerMap({ lat, lon, hasSelectedCoordinates = f
       >
         {/* CartoDB Dark Matter Tiles */}
         <TileLayer
-          url="https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png"
-          attribution='&copy; <a href="https://carto.com/">CartoDB</a>'
+          url={TILE_URL}
+          attribution={TILE_ATTRIBUTION}
         />
 
         {/* 500m Catchment Area */}

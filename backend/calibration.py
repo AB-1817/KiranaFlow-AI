@@ -35,15 +35,8 @@ def compute_empirical_calibration(
             .all()
         )
 
+    # Never fall back to other tenants' outcomes: that would disclose their repayment figures.
     scope = "tenant"
-    if len(rows) < min_samples:
-        rows = (
-            db.query(LoanOutcome, Assessment)
-            .join(Assessment, LoanOutcome.assessment_id == Assessment.id)
-            .filter(LoanOutcome.is_sandbox.is_(False))
-            .all()
-        )
-        scope = "platform"
 
     sample_count = len(rows)
     if sample_count == 0:

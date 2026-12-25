@@ -21,6 +21,7 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 import api  # noqa: E402
+from underwriting import paths, pipeline  # noqa: E402
 import fraudengine  # noqa: E402
 import fusion_engine  # noqa: E402
 import gatekeeper  # noqa: E402
@@ -39,8 +40,8 @@ def isolate_persistent_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
     thumbs_dir = tmp_path / "_report_thumbs"
     thumbs_dir.mkdir(parents=True, exist_ok=True)
-    monkeypatch.setattr(api, "REPORT_THUMBS_DIR", thumbs_dir)
-    monkeypatch.setattr(api, "TEMP_UPLOADS_DIR", tmp_path / "temp_uploads")
+    monkeypatch.setattr(paths, "REPORT_THUMBS_DIR", thumbs_dir)
+    monkeypatch.setattr(paths, "TEMP_UPLOADS_DIR", tmp_path / "temp_uploads")
     (tmp_path / "temp_uploads").mkdir(parents=True, exist_ok=True)
 
     # Disable real SigLIP/COCO model loading by default for fast deterministic unit tests;
@@ -223,7 +224,7 @@ def test_blank_and_tiny_images_rejected_with_422(tmp_path: Path):
 def test_non_store_dog_photo_rejected_with_422_and_no_hash_leak(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     imgs = [_make_textured_image(tmp_path / f"dog_{i}.jpg", seed=i + 20) for i in range(3)]
     # Even if best.pt had noisy textures, SigLIP + COCO negative vetoes catch the dog
-    monkeypatch.setattr(api, "extract_vision_features", lambda paths: _mock_valid_vision(paths, detections_per_img=15))
+    monkeypatch.setattr(pipeline, "extract_vision_features", lambda paths: _mock_valid_vision(paths, detections_per_img=15))
     gatekeeper.set_gatekeeper_test_hooks(
         semantic_fn=lambda _: {
             "store_score": 0.04,
@@ -245,7 +246,7 @@ def test_non_store_dog_photo_rejected_with_422_and_no_hash_leak(tmp_path: Path, 
 
 def test_zero_detection_non_store_rejected_with_422(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     imgs = [_make_textured_image(tmp_path / f"wall_{i}.jpg", seed=i + 30) for i in range(3)]
-    monkeypatch.setattr(api, "extract_vision_features", lambda paths: _mock_valid_vision(paths, detections_per_img=0, density=0.0))
+    monkeypatch.setattr(pipeline, "extract_vision_features", lambda paths: _mock_valid_vision(paths, detections_per_img=0, density=0.0))
     gatekeeper.set_gatekeeper_test_hooks(
         semantic_fn=lambda _: {
             "store_score": 0.08,
@@ -356,7 +357,7 @@ def test_duplicate_and_spoofed_submissions_zero_loan(tmp_path: Path, monkeypatch
         _make_exif_image(tmp_path / f"shop_{i}.jpg", seed=100 + i, lat=18.5204, lon=73.8567)
         for i in range(3)
     ]
-    monkeypatch.setattr(api, "extract_vision_features", lambda paths: _mock_valid_vision(paths, detections_per_img=30))
+    monkeypatch.setattr(pipeline, "extract_vision_features", lambda paths: _mock_valid_vision(paths, detections_per_img=30))
     gatekeeper.set_gatekeeper_test_hooks(
         semantic_fn=lambda _: {"store_score": 0.92, "top_negative_score": 0.02, "top_negative_code": "NON_STORE_ANIMAL_DETECTED"},
         coco_fn=lambda _: [],
@@ -377,7 +378,7 @@ def test_duplicate_and_spoofed_submissions_zero_loan(tmp_path: Path, monkeypatch
     assert d1["decision_status"] in ("AUTO_APPROVE", "MANUAL_REVIEW")
     assert d1["trust_score"] > 0.8
 
-    # Second submission of same images MUST trigger duplicate veto -> 0 loan & REJECTED_FRAUD
+    # A retry on the public demo is not fraud (lenders' /v1 keeps the database check).
     r2 = client.post(
         "/predict",
         files=_open_files_payload(imgs),
@@ -385,13 +386,8 @@ def test_duplicate_and_spoofed_submissions_zero_loan(tmp_path: Path, monkeypatch
     )
     assert r2.status_code == 200
     d2 = r2.json()
-    assert d2["duplicate_detected"] is True
-    assert "duplicate_evidence_detected" in d2["fraud_flags"]
-    assert d2["trust_score"] == 0.0
-    assert d2["recommended_loan_amount"] == 0
-    assert d2["monthly_revenue"] == 0
-    assert d2["safe_loan_band"] == "INELIGIBLE"
-    assert d2["decision_status"] == "REJECTED_FRAUD"
+    assert d2["duplicate_detected"] is False
+    assert d2["recommended_loan_amount"] == d1["recommended_loan_amount"]
 
     # Intra-batch duplicate (3 copies of same fresh image) -> 0 loan & REJECTED_FRAUD
     fresh = _make_exif_image(tmp_path / "fresh_copy.jpg", seed=205, lat=18.5204, lon=73.8567)
@@ -453,7 +449,7 @@ def test_video_does_not_inflate_sku_counts_and_catches_mismatch(tmp_path: Path, 
         def predict(self, **kwargs):
             return [_FakeRes(self.n_det)]
 
-    monkeypatch.setattr(api, "extract_vision_features", lambda paths: _mock_valid_vision(paths, detections_per_img=25))
+    monkeypatch.setattr(pipeline, "extract_vision_features", lambda paths: _mock_valid_vision(paths, detections_per_img=25))
     monkeypatch.setattr(vision, "load_model", lambda: _FakeYolo(20))
     gatekeeper.set_gatekeeper_test_hooks(
         semantic_fn=lambda _: {"store_score": 0.90, "top_negative_score": 0.01, "top_negative_code": "NON_STORE_ANIMAL_DETECTED"},
@@ -509,7 +505,7 @@ def test_single_health_and_honest_pdf_generation(tmp_path: Path, monkeypatch: py
         _make_exif_image(tmp_path / f"pdf_shop_{i}.jpg", seed=600 + i, lat=18.5204, lon=73.8567)
         for i in range(3)
     ]
-    monkeypatch.setattr(api, "extract_vision_features", lambda paths: _mock_valid_vision(paths, detections_per_img=30))
+    monkeypatch.setattr(pipeline, "extract_vision_features", lambda paths: _mock_valid_vision(paths, detections_per_img=30))
     gatekeeper.set_gatekeeper_test_hooks(
         semantic_fn=lambda _: {"store_score": 0.91, "top_negative_score": 0.02, "top_negative_code": "NON_STORE_ANIMAL_DETECTED"},
         coco_fn=lambda _: [],
@@ -523,9 +519,9 @@ def test_single_health_and_honest_pdf_generation(tmp_path: Path, monkeypatch: py
     assert pred_resp.status_code == 200
     pred_json = pred_resp.json()
     # Thumbnail preserved safely even after raw temp upload cleanup
-    assert (api.REPORT_THUMBS_DIR / f"{pred_json['session_id']}.jpg").exists()
+    assert (paths.REPORT_THUMBS_DIR / f"{pred_json['session_id']}.jpg").exists()
 
-    pdf_resp = client.post("/generate_report", json=pred_json)
+    pdf_resp = client.post("/generate_report", json={"session_id": pred_json["session_id"]})
     assert pdf_resp.status_code == 200
     assert pdf_resp.headers["content-type"] == "application/pdf"
     assert pdf_resp.content.startswith(b"%PDF-")

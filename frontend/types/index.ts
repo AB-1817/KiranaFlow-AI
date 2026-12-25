@@ -19,7 +19,6 @@ export interface VisionFeatures {
   sku_diversity_proxy: number
   refill_signal_proxy: string
   images_analyzed: number
-  demo_mode?: boolean
   calibration_note?: string
   category_value_breakdown?: Record<string, any>
   per_image: PerImageResult[]
@@ -111,7 +110,32 @@ export interface DataProvenance {
   consent_id?: string | null
 }
 
+export interface LoanSizing {
+  label: string
+  monthly_revenue: number
+  net_monthly_income: number
+  monthly_instalment: number
+  recommended_loan_amount: number
+  revenue_basis: string
+  assumptions: {
+    stock_value: number
+    turnover_days: number
+    bank_monthly_inflow: number | null
+    store_category: string
+    margin: number
+    annual_interest_rate: number
+    tenure_months: number
+    trust_score: number
+    location_cap_applied: boolean
+  }
+}
+
 export interface PredictionResponse {
+  recommended_action?: string
+  estimate_label?: string
+  site_visit?: { verified: boolean; problems: string[]; officer_name?: string; captured_at?: string } | null
+  site_visit_required?: boolean
+  loan_sizing?: LoanSizing | null
   // Core financials
   monthly_revenue: number
   net_cash_flow: number
@@ -137,6 +161,7 @@ export interface PredictionResponse {
   // Decisioning & status
   decision_status?: 'AUTO_APPROVE' | 'MANUAL_REVIEW' | 'REJECTED_FRAUD' | 'REJECTED_INVALID_EVIDENCE' | string
   reason_codes?: string[]
+  borrower_explanation?: string[]
   fraud_status: string
   review_route: string
   fraud_flags: string[]
@@ -181,16 +206,20 @@ export interface GatekeeperRejectionDetail {
   error?: string
   message?: string
   reason_codes?: string[]
+  borrower_explanation?: string[]
   per_image?: Array<{
     file?: string
     passed?: boolean
     reason_codes?: string[]
+    borrower_explanation?: string[]
   }>
 }
 
 export interface UploadedFile {
   file: File
   preview?: string
+  /** Set only on photos taken with the in-app camera. */
+  captureToken?: string
 }
 
 export interface FlashcardData {

@@ -13,6 +13,8 @@ from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
 _CACHE_DIR = Path(__file__).resolve().parent / ".osm_cache"
+# Committed, pre-warmed entries shipped with the app (OpenStreetMap data, ODbL).
+_SEED_DIR = Path(__file__).resolve().parent / "geo_seed"
 
 
 def _key(kind: str, lat: float, lon: float, radius_m: int) -> str:
@@ -32,7 +34,10 @@ def read_osm_cache(kind: str, lat: float, lon: float, radius_m: int) -> Dict[str
     """Return exact cached payload or empty dict on miss / error."""
     try:
         _CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        path = _CACHE_DIR / _key(kind, float(lat), float(lon), int(radius_m))
+        name = _key(kind, float(lat), float(lon), int(radius_m))
+        path = _CACHE_DIR / name
+        if not path.exists():
+            path = _SEED_DIR / name
         if not path.exists():
             return {}
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -54,12 +59,10 @@ def read_nearest_osm_cache(
         return exact, 0.0
 
     try:
-        if not _CACHE_DIR.exists():
-            return {}, None
         best_payload: Dict[str, Any] = {}
         best_dist = float(max_distance_m)
         prefix = f"{kind}_"
-        for p in _CACHE_DIR.glob(f"{prefix}*.json"):
+        for p in [*_CACHE_DIR.glob(f"{prefix}*.json"), *_SEED_DIR.glob(f"{prefix}*.json")]:
             parts = p.stem.split("_")
             if len(parts) != 4:
                 continue

@@ -92,6 +92,7 @@ class Assessment(Base):
     media_erased_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    site_visit_json: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSON, nullable=True)
 
     tenant: Mapped["Tenant"] = relationship(back_populates="assessments")
 
@@ -196,6 +197,12 @@ class OperatorUser(Base):
     password_hash: Mapped[str] = mapped_column(String(256), nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     last_login_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    mfa_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    totp_secret_enc: Mapped[Optional[str]] = mapped_column(String(256), nullable=True)
+    totp_last_step: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    password_changed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    reset_token_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
+    reset_expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
 
@@ -217,6 +224,22 @@ class DecisionApprovalRequest(Base):
     review_notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     reviewed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class DemoResult(Base):
+    __tablename__ = "demo_results"
+    __table_args__ = (Index("ix_demo_results_expires_at", "expires_at"),)
+
+    session_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    payload_json: Mapped[Dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class UsedCaptureToken(Base):
+    __tablename__ = "used_capture_tokens"
+
+    nonce: Mapped[str] = mapped_column(String(64), primary_key=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
 class RateLimitEvent(Base):
@@ -250,3 +273,48 @@ class AsyncJob(Base):
     run_after: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class ReviewRequest(Base):
+    """An applicant asking the lender to look at a decision again."""
+
+    __tablename__ = "review_requests"
+    __table_args__ = (Index("ix_review_tenant_status", "tenant_id", "status"),)
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False)
+    assessment_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    contact_encrypted: Mapped[str] = mapped_column(Text, nullable=False)
+    message: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="open")
+    resolution_notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    resolved_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class FieldRecord(Base):
+    """Verified sales for one assessed store, collected to measure accuracy."""
+
+    __tablename__ = "field_records"
+    __table_args__ = (UniqueConstraint("assessment_id", name="uq_field_record_assessment"),)
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False, index=True)
+    assessment_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    store_ref: Mapped[str] = mapped_column(String(128), nullable=False)
+    city: Mapped[str] = mapped_column(String(80), nullable=False)
+    store_size_sqft: Mapped[int] = mapped_column(Integer, nullable=False)
+    store_category: Mapped[str] = mapped_column(String(40), nullable=False)
+    latitude: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    longitude: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    verified_monthly_sales: Mapped[float] = mapped_column(Float, nullable=False)
+    verification_method: Mapped[str] = mapped_column(String(32), nullable=False)
+    verification_days: Mapped[int] = mapped_column(Integer, nullable=False)
+    # Estimates are copied here so the figures survive assessment retention.
+    formula_revenue: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    model_revenue: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    features_json: Mapped[Dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    holdout: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    photo_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    collected_by: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)

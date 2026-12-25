@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from 'react'
 import dynamic from 'next/dynamic'
+import { getCaptureToken } from '@/lib/api'
 import { UploadedFile } from '@/types'
 
 interface Props {
@@ -21,6 +22,8 @@ interface Props {
   setReceivableDays: (n: number) => void
   payableDays: number
   setPayableDays: (n: number) => void
+  storeCategory: string
+  setStoreCategory: (c: string) => void
   showFraudSummary?: boolean
   duplicateDetected?: boolean
   hasMetadataWarning?: boolean
@@ -41,6 +44,7 @@ export default function UploadPanel({
   inventoryDays, setInventoryDays,
   receivableDays, setReceivableDays,
   payableDays, setPayableDays,
+  storeCategory, setStoreCategory,
   showFraudSummary = false,
   duplicateDetected = false,
   hasMetadataWarning = false,
@@ -53,6 +57,7 @@ export default function UploadPanel({
   const camVideoRef  = useRef<HTMLVideoElement>(null)
   const camCanvasRef = useRef<HTMLCanvasElement>(null)
   const camStreamRef = useRef<MediaStream | null>(null)
+  const captureTokenRef = useRef<string | undefined>(undefined)
   const bankRef      = useRef<HTMLInputElement>(null)
   const billRef      = useRef<HTMLInputElement>(null)
   const receiptRef   = useRef<HTMLInputElement>(null)
@@ -92,6 +97,10 @@ export default function UploadPanel({
         audio: false,
       })
       camStreamRef.current = stream
+      // Without a token the photos are still accepted, at the ordinary trust level.
+      getCaptureToken()
+        .then(token => { captureTokenRef.current = token })
+        .catch(() => { captureTokenRef.current = undefined })
       setCameraOpen(true)
       setTimeout(() => {
         if (camVideoRef.current) {
@@ -116,7 +125,7 @@ export default function UploadPanel({
     cvs.toBlob(blob => {
       if (!blob) return
       const f = new File([blob], `live_capture_${Date.now()}.jpg`, { type: 'image/jpeg' })
-      setStorePhotos([...storePhotos, { file: f, preview: URL.createObjectURL(f) }].slice(0, 5))
+      setStorePhotos([...storePhotos, { file: f, preview: URL.createObjectURL(f), captureToken: captureTokenRef.current }].slice(0, 5))
     }, 'image/jpeg', 0.92)
   }
 
@@ -270,6 +279,7 @@ export default function UploadPanel({
             type="text" 
             value={address} 
             onChange={e => setAddress(e.target.value)}
+            aria-label="Search for the store location"
             placeholder="Search address, landmark, or pincode..." 
             className="input text-xs py-2.5 pr-10 bg-[var(--canvas)] focus:border-[var(--primary)]" 
             style={{ paddingLeft: '36px' }}
@@ -464,6 +474,12 @@ export default function UploadPanel({
       {/* Working capital inputs */}
       <div className="border-t border-[var(--hairline)] pt-4">
         <h4 className="text-lg font-bold text-[var(--ink)] mb-3">Working Capital (CCC)</h4>
+        <label className="block text-xs font-bold text-[var(--muted)] mb-3">
+          Store category (sets the margin)
+          <select value={storeCategory} onChange={e => setStoreCategory(e.target.value)} className="input text-sm py-2 mt-1 w-full">
+            {['Staples-heavy', 'Balanced', 'FMCG-dominant', 'Specialist'].map(c => <option key={c}>{c}</option>)}
+          </select>
+        </label>
         {[
           { label: 'Inventory Days', value: inventoryDays, setValue: setInventoryDays },
           { label: 'Receivable Days', value: receivableDays, setValue: setReceivableDays },
