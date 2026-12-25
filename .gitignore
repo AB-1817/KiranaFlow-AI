@@ -3,15 +3,22 @@ frontend/node_modules/
 frontend/.next/
 frontend/out/
 frontend/.env*.local
+*.tsbuildinfo
 
 # Backend
-backend/__pycache__/
-backend/*.pyc
+__pycache__/
+*.py[cod]
 backend/.env
 backend/venv/
 backend/.venv/
 backend/.osm_cache/
+backend/.ultralytics_cache/
+backend/data/
 backend/temp_uploads/
+backend/models/siglip_vision.onnx
+*.onnx.data
+*.db
+*.sqlite3
 
 # IDE
 .vscode/
@@ -20,6 +27,12 @@ backend/temp_uploads/
 # OS
 .DS_Store
 Thumbs.db
+debug.log
+
+# Test caches
+.pytest_cache/
+test-results/
+playwright-report/
 
 # Prototypes
 kirana_proto*/

@@ -10,7 +10,10 @@ import {
 import InnovationsPanel from './InnovationsPanel'
 import { downloadReport } from '@/lib/api'
 
-interface Props { result: PredictionResponse }
+interface Props {
+  result: PredictionResponse
+  apiKey?: string | null
+}
 
 function fmt(n: number) {
   if (n >= 100000) return `₹${(n / 100000).toFixed(1)}L`
@@ -48,13 +51,18 @@ const routeConfig: Record<string, { color: string; bg: string; border: string; i
     color: 'text-red-400', bg: 'bg-red-500/[0.08]', border: 'border-red-500/30',
     icon: '✕', glow: 'shadow-red-500/10',
   },
+  'Rejected': {
+    color: 'text-red-400', bg: 'bg-red-500/[0.12]', border: 'border-red-500/40',
+    icon: '✕', glow: 'shadow-red-500/20',
+  },
 }
 
 const fraudStatusConfig: Record<string, { color: string; bg: string; border: string }> = {
-  'No Flags Detected':                    { color: 'text-emerald-400', bg: 'bg-emerald-500/10', border: 'border-emerald-500/25' },
-  'No Critical Flags':                    { color: 'text-sky-400',     bg: 'bg-sky-500/10',     border: 'border-sky-500/25'     },
-  'Review Recommended':                   { color: 'text-amber-400',   bg: 'bg-amber-500/10',   border: 'border-amber-500/25'   },
-  'Flags Detected — Investigation Required': { color: 'text-red-400', bg: 'bg-red-500/10',     border: 'border-red-500/25'     },
+  'No Flags Detected':                        { color: 'text-emerald-400', bg: 'bg-emerald-500/10', border: 'border-emerald-500/25' },
+  'No Critical Flags':                        { color: 'text-sky-400',     bg: 'bg-sky-500/10',     border: 'border-sky-500/25'     },
+  'Review Recommended':                       { color: 'text-amber-400',   bg: 'bg-amber-500/10',   border: 'border-amber-500/25'   },
+  'Flags Detected — Investigation Required':  { color: 'text-red-400',     bg: 'bg-red-500/10',     border: 'border-red-500/25'     },
+  'Rejected — Critical Fraud / Evidence Veto':{ color: 'text-red-300',     bg: 'bg-red-500/15',     border: 'border-red-500/40'     },
 }
 
 const cccLabels: Record<string, { label: string; color: string; bg: string }> = {
@@ -79,11 +87,16 @@ function ShapTooltip({ active, payload }: any) {
       <p className={`font-bold mono ${pos ? 'text-teal-400' : 'text-red-400'}`}>
         {pos ? '+' : ''}{d.value.toFixed(4)}
       </p>
+      {typeof d.shap_inr === 'number' && (
+        <p className="text-[10px] text-slate-400 mono mt-0.5">
+          Impact: {d.shap_inr >= 0 ? '+' : ''}₹{Math.round(d.shap_inr).toLocaleString('en-IN')}
+        </p>
+      )}
     </div>
   )
 }
 
-export default function ResultsPanel({ result }: Props) {
+export default function ResultsPanel({ result, apiKey }: Props) {
   const [tab, setTab] = useState<Tab>('Results')
   const [copied, setCopied] = useState(false)
 
@@ -92,6 +105,8 @@ export default function ResultsPanel({ result }: Props) {
   const cccKey    = result.ccc_tier?.toLowerCase() ?? 'n/a'
   const cccCfg    = cccLabels[cccKey] ?? cccLabels['N/A']
   const vf        = result.vision_features
+  const prov      = result.data_provenance ?? {}
+  const geoSource = result.geo_features.geo_source ?? prov.geo_source ?? 'fallback'
   const shapMax   = Math.max(...result.shap_contributions.map(s => Math.abs(s.value)), 0.01)
 
   const cleanFlags     = result.fraud_flags.filter(f => f.toLowerCase().includes('no fraud') || f.toLowerCase().includes('no indicator'))
@@ -107,7 +122,7 @@ export default function ResultsPanel({ result }: Props) {
   const handleDownloadPdf = async () => {
     try {
       setIsDownloading(true)
-      await downloadReport(result)
+      await downloadReport(result, apiKey)
     } catch (e) {
       console.error(e)
       alert("Failed to generate PDF")
@@ -165,13 +180,61 @@ export default function ResultsPanel({ result }: Props) {
 
       {tab === 'Results' && <>
 
+      {/* ── Provenance & Honest Calibration Banners ── */}
+      {(geoSource === 'fallback' || prov.ocr_status === 'binary_missing' || prov.ocr_status === 'ocr_unavailable' || prov.bank_tamper_suspected) && (
+        <div className="space-y-2">
+          {prov.bank_tamper_suspected && (
+            <div className="rounded-xl border border-red-500/40 bg-red-500/[0.10] px-4 py-2.5 flex items-center justify-between gap-3">
+              <p className="text-xs text-red-300 font-medium">
+                <strong>Bank Statement Forensic Alert:</strong> PDF editor metadata or running-balance discontinuity detected on submitted statement.
+              </p>
+              <span className="text-[10px] font-mono font-bold uppercase px-2 py-0.5 rounded bg-red-500/20 text-red-200 border border-red-500/40 flex-shrink-0">
+                tamper_suspected
+              </span>
+            </div>
+          )}
+          {geoSource === 'fallback' && (
+            <div className="rounded-xl border border-amber-500/30 bg-amber-500/[0.08] px-4 py-2.5 flex items-center justify-between gap-3">
+              <p className="text-xs text-amber-300 font-medium">
+                <strong>Geo Fallback Active:</strong> City Census baseline used because live Overpass / cached OSM data was unavailable for these coordinates.
+              </p>
+              <span className="text-[10px] font-mono font-bold uppercase px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 flex-shrink-0">
+                geo_source: fallback
+              </span>
+            </div>
+          )}
+          {(prov.ocr_status === 'binary_missing' || prov.ocr_status === 'ocr_unavailable') && (
+            <div className="rounded-xl border border-amber-500/30 bg-amber-500/[0.08] px-4 py-2.5 flex items-center justify-between gap-3">
+              <p className="text-xs text-amber-300 font-medium">
+                <strong>OCR Unavailable:</strong> Local Tesseract OCR binary is missing; supplier bill / receipt amounts were not extracted automatically.
+              </p>
+              <span className="text-[10px] font-mono font-bold uppercase px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 flex-shrink-0">
+                {prov.ocr_status}
+              </span>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* ── Decision Banner ── */}
       <div className={`card p-5 border ${route.border} ${route.bg} shadow-lg ${route.glow}`}>
         <div className="flex flex-col 2xl:flex-row 2xl:items-center justify-between gap-5">
           <div className="flex items-center gap-4">
             <ConfidenceRing score={result.confidence_score} />
             <div>
-              <p className="label mb-1">Assessment Decision</p>
+              <div className="flex items-center gap-2 mb-1">
+                <p className="label">Assessment Decision</p>
+                {result.decision_status && (
+                  <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded bg-white/[0.06] border border-white/10 text-slate-300">
+                    {result.decision_status}
+                  </span>
+                )}
+                {typeof result.trust_score === 'number' && (
+                  <span className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded border ${result.trust_score >= 0.7 ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-400' : 'bg-red-500/10 border-red-500/25 text-red-400'}`}>
+                    Trust: {(result.trust_score * 100).toFixed(0)}%
+                  </span>
+                )}
+              </div>
               <p className={`text-2xl font-bold ${route.color} leading-tight`}>{result.review_route}</p>
               {/* fraud_status as badge */}
               <span className={`inline-flex items-center gap-1.5 mt-1.5 text-[10px] font-bold px-2 py-1 rounded-lg border ${fraudCfg.bg} ${fraudCfg.border} ${fraudCfg.color}`}>
@@ -282,7 +345,16 @@ export default function ResultsPanel({ result }: Props) {
 
       {/* ── Geo Intelligence ── */}
       <div className="card p-5">
-        <p className="label mb-4">Geo Intelligence</p>
+        <div className="flex items-center justify-between mb-4">
+          <p className="label">Geo Intelligence</p>
+          <span className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded border ${
+            geoSource === 'live' ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-400'
+            : geoSource === 'cached' ? 'bg-teal-500/10 border-teal-500/25 text-teal-400'
+            : 'bg-amber-500/10 border-amber-500/25 text-amber-400'
+          }`}>
+            source: {geoSource}{result.geo_features.city_name ? ` · ${result.geo_features.city_name}` : ''}
+          </span>
+        </div>
         <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
           {[
             {
@@ -310,9 +382,65 @@ export default function ResultsPanel({ result }: Props) {
         </div>
       </div>
 
+      {/* ── Bank & Payment Document Truth Layer ── */}
+      {(result.bank_analysis || result.payment_reconciliation) && (
+        <div className="card p-5">
+          <p className="label mb-3">Document &amp; Cash-Flow Verification</p>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            {result.bank_analysis && (
+              <div className="bg-white/[0.03] rounded-xl p-3.5 border border-white/[0.06]">
+                <div className="flex items-center justify-between mb-2">
+                  <span className="text-xs font-bold text-slate-200">Bank Statement (pdfplumber)</span>
+                  <span className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded border ${result.bank_analysis.parsed ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-400' : 'bg-amber-500/10 border-amber-500/25 text-amber-400'}`}>
+                    {result.bank_analysis.status}
+                  </span>
+                </div>
+                <div className="grid grid-cols-3 gap-2 text-center mt-2">
+                  <div>
+                    <p className="text-sm font-bold text-teal-400">{result.bank_analysis.transaction_count ?? 0}</p>
+                    <p className="text-[10px] text-slate-500">Transactions</p>
+                  </div>
+                  <div>
+                    <p className="text-sm font-bold text-indigo-400">{result.bank_analysis.upi_transaction_count ?? 0}</p>
+                    <p className="text-[10px] text-slate-500">UPI Txns</p>
+                  </div>
+                  <div>
+                    <p className="text-sm font-bold text-emerald-400">{fmt(result.bank_analysis.estimated_monthly_inflow ?? 0)}</p>
+                    <p className="text-[10px] text-slate-500">Monthly Inflow</p>
+                  </div>
+                </div>
+              </div>
+            )}
+            {result.payment_reconciliation && (
+              <div className="bg-white/[0.03] rounded-xl p-3.5 border border-white/[0.06]">
+                <div className="flex items-center justify-between mb-2">
+                  <span className="text-xs font-bold text-slate-200">Bill vs Payment Receipt OCR</span>
+                  <span className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded border ${
+                    result.payment_reconciliation.status === 'matched' ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-400'
+                    : result.payment_reconciliation.status === 'mismatch' ? 'bg-red-500/10 border-red-500/25 text-red-400'
+                    : 'bg-amber-500/10 border-amber-500/25 text-amber-400'
+                  }`}>
+                    {result.payment_reconciliation.status}
+                  </span>
+                </div>
+                <p className="text-xs text-slate-400 mt-1">
+                  Bill Date: <span className="mono text-slate-200">{result.payment_reconciliation.bill_date || 'Not detected'}</span> · Receipt Date:{' '}
+                  <span className="mono text-slate-200">{result.payment_reconciliation.payment_date || 'Not detected'}</span>
+                </p>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* ── SHAP Explainability ── */}
       <div className="card p-5">
-        <p className="label mb-4">Model Explainability — Feature Contributions</p>
+        <div className="flex items-center justify-between mb-4">
+          <p className="label">Model Explainability — Feature Contributions</p>
+          <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-white/[0.04] border border-white/10 text-slate-400">
+            {prov.attribution_mode === 'tree_shap' ? 'Exact shap.TreeExplainer' : prov.attribution_mode ?? 'shap'}
+          </span>
+        </div>
 
         {/* Horizontal bars */}
         <div className="space-y-3 mb-5">
@@ -328,8 +456,10 @@ export default function ResultsPanel({ result }: Props) {
                     style={{ width: `${pct}%` }}
                   />
                 </div>
-                <span className={`text-xs font-bold mono w-16 text-right ${positive ? 'text-teal-400' : 'text-red-400'}`}>
-                  {positive ? '+' : ''}{s.value.toFixed(4)}
+                <span className={`text-xs font-bold mono w-24 text-right ${positive ? 'text-teal-400' : 'text-red-400'}`}>
+                  {typeof s.shap_inr === 'number'
+                    ? `${s.shap_inr >= 0 ? '+' : ''}₹${Math.round(s.shap_inr).toLocaleString('en-IN')}`
+                    : `${positive ? '+' : ''}${s.value.toFixed(4)}`}
                 </span>
               </div>
             )
@@ -430,12 +560,12 @@ export default function ResultsPanel({ result }: Props) {
           {[
             {
               label: 'Inference Mode',
-              value: result.raw_metadata.mode.toUpperCase(),
-              badge: result.raw_metadata.mode === 'demo' ? 'badge-demo' : 'badge-teal',
+              value: result.raw_metadata?.mode?.toUpperCase() || 'YOLO',
+              badge: 'badge-teal',
             },
             {
               label: 'Images Processed',
-              value: `${result.raw_metadata.processed_images} images`,
+              value: `${result.raw_metadata?.processed_images ?? vf.images_analyzed} images`,
               badge: null,
             },
             {
@@ -445,13 +575,13 @@ export default function ResultsPanel({ result }: Props) {
             },
             {
               label: 'YOLO Model',
-              value: result.raw_metadata.yolo_model.split(/[/\\]/).pop() || result.raw_metadata.yolo_model,
-              title: result.raw_metadata.yolo_model,
+              value: (result.raw_metadata?.yolo_model || 'best.pt').split(/[/\\]/).pop() || 'best.pt',
+              title: result.raw_metadata?.yolo_model || 'best.pt',
               badge: null,
             },
             {
               label: 'GPS (metadata)',
-              value: result.raw_metadata.lat != null
+              value: result.raw_metadata?.lat != null
                 ? `${result.raw_metadata.lat.toFixed(4)}, ${result.raw_metadata.lon?.toFixed(4)}`
                 : 'Not provided',
               badge: null,

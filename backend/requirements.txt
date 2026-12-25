@@ -1,26 +1,39 @@
-fastapi==0.104.1
-uvicorn[standard]==0.24.0
-python-multipart==0.0.6
-pydantic==2.5.0
-pillow==10.1.0
-numpy>=1.22.4,<2.0.0
-pandas==2.1.3
-scikit-learn==1.3.2
-PyPDF2==3.0.1
-reportlab==4.5.0
-geopy==2.4.1
-python-dotenv==1.0.0
+# ── Web API & Validation ──────────────────────────────────────────────────────
+fastapi>=0.110.0,<1.0.0
+uvicorn[standard]>=0.27.0,<1.0.0
+python-multipart>=0.0.9
+pydantic>=2.6.0,<3.0.0
+python-dotenv>=1.0.0
 
-# ── Core ML & vision ──────────────────────────────────────────────────────────
-ultralytics>=8.0.0
+# ── Core ML, Tabular Explainability & ONNX Runtime ────────────────────────────
+numpy>=1.26.0,<3.0.0
+pandas>=2.1.3
+scikit-learn>=1.3.2
+xgboost>=2.0.0
+shap>=0.45.0
 joblib>=1.3.0
+onnxruntime>=1.18.0
 
-# ── Geo intelligence (OSM) ────────────────────────────────────────────────────
-osmnx>=1.7.0
-requests>=2.31.0
-
-# ── Fraud engine ─────────────────────────────────────────────────────────────
+# ── Vision, Image Integrity, Fraud & Documents ────────────────────────────────
+pillow>=10.2.0
+opencv-python-headless>=4.9.0
 ImageHash>=4.3.1
-
-# ── OCR (optional — requires Tesseract-OCR installed on host) ─────────────────
+pdfplumber>=0.11.0
+reportlab>=4.2.0
 pytesseract>=0.3.10
+
+# ── Geo Intelligence & HTTP Client ────────────────────────────────────────────
+geopy>=2.4.1
+osmnx>=1.9.0
+requests>=2.31.0
+httpx>=0.27.0
+
+# ── B2B Persistence, Migrations & Security ────────────────────────────────────
+SQLAlchemy>=2.0.30,<3.0.0
+alembic>=1.13.0
+cryptography>=42.0.0
+psycopg2-binary>=2.9.9
+
+# NOTE: PyTorch/Ultralytics/Transformers (ultralytics, torch, transformers, onnx,
+# sentencepiece) are only required when re-exporting .pt -> .onnx via
+# backend/scripts/export_onnx_models.py or running KIRANAFLOW_USE_PT=1 fallback.

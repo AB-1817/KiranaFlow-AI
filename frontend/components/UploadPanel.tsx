@@ -1,6 +1,6 @@
 'use client'
 
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import dynamic from 'next/dynamic'
 import { UploadedFile } from '@/types'
 
@@ -11,6 +11,8 @@ interface Props {
   setBankStatement: (f: File | null) => void
   supplierBill: UploadedFile | null
   setSupplierBill: (f: UploadedFile | null) => void
+  paymentReceipt: UploadedFile | null
+  setPaymentReceipt: (f: UploadedFile | null) => void
   shopVideo: File | null
   setShopVideo: (f: File | null) => void
   inventoryDays: number
@@ -22,6 +24,8 @@ interface Props {
   showFraudSummary?: boolean
   duplicateDetected?: boolean
   hasMetadataWarning?: boolean
+  consentGranted: boolean
+  setConsentGranted: (b: boolean) => void
   lat: string; setLat: (v: string) => void
   lon: string; setLon: (v: string) => void
 }
@@ -32,6 +36,7 @@ export default function UploadPanel({
   storePhotos, setStorePhotos,
   bankStatement, setBankStatement,
   supplierBill, setSupplierBill,
+  paymentReceipt, setPaymentReceipt,
   shopVideo, setShopVideo,
   inventoryDays, setInventoryDays,
   receivableDays, setReceivableDays,
@@ -39,18 +44,85 @@ export default function UploadPanel({
   showFraudSummary = false,
   duplicateDetected = false,
   hasMetadataWarning = false,
+  consentGranted,
+  setConsentGranted,
   lat, setLat, lon, setLon,
 }: Props) {
-  const photosRef = useRef<HTMLInputElement>(null)
-  const bankRef   = useRef<HTMLInputElement>(null)
-  const billRef   = useRef<HTMLInputElement>(null)
-  const videoRef  = useRef<HTMLInputElement>(null)
+  const photosRef    = useRef<HTMLInputElement>(null)
+  const mobileCamRef = useRef<HTMLInputElement>(null)
+  const camVideoRef  = useRef<HTMLVideoElement>(null)
+  const camCanvasRef = useRef<HTMLCanvasElement>(null)
+  const camStreamRef = useRef<MediaStream | null>(null)
+  const bankRef      = useRef<HTMLInputElement>(null)
+  const billRef      = useRef<HTMLInputElement>(null)
+  const receiptRef   = useRef<HTMLInputElement>(null)
+  const videoRef     = useRef<HTMLInputElement>(null)
   const [dragPhoto, setDragPhoto] = useState(false)
+  const [cameraOpen, setCameraOpen] = useState(false)
+  const [cameraErr, setCameraErr] = useState<string | null>(null)
   const [address, setAddress] = useState('')
   const [isSearching, setIsSearching] = useState(false)
 
-  const latNum = Number.parseFloat(lat || '18.5204')
-  const lonNum = Number.parseFloat(lon || '73.8567')
+  const stopCamera = () => {
+    if (camStreamRef.current) {
+      camStreamRef.current.getTracks().forEach(t => t.stop())
+      camStreamRef.current = null
+    }
+    setCameraOpen(false)
+  }
+
+  useEffect(() => {
+    return () => {
+      if (camStreamRef.current) {
+        camStreamRef.current.getTracks().forEach(t => t.stop())
+        camStreamRef.current = null
+      }
+    }
+  }, [])
+
+  const openLiveCamera = async () => {
+    setCameraErr(null)
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+      mobileCamRef.current?.click()
+      return
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 960 } },
+        audio: false,
+      })
+      camStreamRef.current = stream
+      setCameraOpen(true)
+      setTimeout(() => {
+        if (camVideoRef.current) {
+          camVideoRef.current.srcObject = stream
+        }
+      }, 50)
+    } catch (err: any) {
+      setCameraErr(err?.message || 'Camera access blocked — using mobile capture picker.')
+      mobileCamRef.current?.click()
+    }
+  }
+
+  const captureFromCamera = () => {
+    const vid = camVideoRef.current
+    const cvs = camCanvasRef.current
+    if (!vid || !cvs || vid.videoWidth === 0) return
+    cvs.width = vid.videoWidth
+    cvs.height = vid.videoHeight
+    const ctx = cvs.getContext('2d')
+    if (!ctx) return
+    ctx.drawImage(vid, 0, 0, cvs.width, cvs.height)
+    cvs.toBlob(blob => {
+      if (!blob) return
+      const f = new File([blob], `live_capture_${Date.now()}.jpg`, { type: 'image/jpeg' })
+      setStorePhotos([...storePhotos, { file: f, preview: URL.createObjectURL(f) }].slice(0, 5))
+    }, 'image/jpeg', 0.92)
+  }
+
+  const hasSelectedCoords = Boolean(lat.trim() && lon.trim())
+  const latNum = hasSelectedCoords ? Number.parseFloat(lat) : 18.5204
+  const lonNum = hasSelectedCoords ? Number.parseFloat(lon) : 73.8567
 
   const handleSearch = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -118,11 +190,55 @@ export default function UploadPanel({
           <p className="text-[10px] text-slate-600 mt-0.5">JPG, PNG · 3–5 required</p>
         </div>
         <input ref={photosRef} type="file" accept="image/jpeg,image/jpg,image/png" multiple onChange={e => addPhotos(e.target.files)} className="hidden" />
+        <input ref={mobileCamRef} type="file" accept="image/*" capture="environment" onChange={e => addPhotos(e.target.files)} className="hidden" />
+
+        <div className="mt-2 flex gap-2">
+          <button
+            type="button"
+            onClick={cameraOpen ? stopCamera : openLiveCamera}
+            disabled={storePhotos.length >= 5}
+            className="btn-secondary flex-1 justify-center text-[11px] py-1.5 disabled:opacity-40"
+          >
+            {cameraOpen ? 'Close Live Camera' : 'Live Camera Capture'}
+          </button>
+          <button
+            type="button"
+            onClick={() => mobileCamRef.current?.click()}
+            disabled={storePhotos.length >= 5}
+            className="btn-ghost text-[11px] px-2.5 border border-white/10 disabled:opacity-40"
+            title="Native Mobile Camera"
+          >
+            Device Cam
+          </button>
+        </div>
+
+        {cameraErr && <p className="mt-1.5 text-[10px] text-amber-400">{cameraErr}</p>}
+
+        {cameraOpen && (
+          <div className="mt-2.5 p-2 rounded-xl bg-black/50 border border-teal-500/30 space-y-2">
+            <video ref={camVideoRef} autoPlay playsInline muted className="w-full rounded-lg bg-black max-h-44 object-cover" />
+            <canvas ref={camCanvasRef} className="hidden" />
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={captureFromCamera}
+                disabled={storePhotos.length >= 5}
+                className="btn-primary flex-1 justify-center text-xs py-1.5"
+              >
+                Capture Photo ({storePhotos.length}/5)
+              </button>
+              <button type="button" onClick={stopCamera} className="btn-secondary text-xs px-3 py-1.5">
+                Done
+              </button>
+            </div>
+          </div>
+        )}
 
         {storePhotos.length > 0 && (
           <div className="mt-3 grid grid-cols-3 gap-1.5">
             {storePhotos.map((photo, i) => (
               <div key={i} className="relative group aspect-square">
+                {/* eslint-disable-next-line @next/next/no-img-element */}
                 <img src={photo.preview} alt={`Store ${i + 1}`} className="w-full h-full object-cover rounded-lg border border-white/[0.08]" />
                 <button
                   onClick={() => setStorePhotos(storePhotos.filter((_, j) => j !== i))}
@@ -170,17 +286,38 @@ export default function UploadPanel({
           </button>
         </form>
 
-        <p className="text-[10px] text-[var(--muted-soft)] mb-2 flex items-center gap-1">
-          <svg className="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
-          </svg>
-          Drag the pin to adjust location precisely
-        </p>
+        <div className="flex items-center justify-between gap-2 mb-2">
+          <p className={`text-[10px] font-medium ${hasSelectedCoords ? 'text-emerald-400' : 'text-amber-400'}`}>
+            {hasSelectedCoords
+              ? `GPS attached: ${latNum.toFixed(4)}, ${lonNum.toFixed(4)}`
+              : 'Preview map centered on Pune — click map, search, or lock GPS'}
+          </p>
+          <div className="flex items-center gap-1.5">
+            {!hasSelectedCoords ? (
+              <button
+                type="button"
+                onClick={() => { setLat('18.520400'); setLon('73.856700'); setAddress('Pune, Maharashtra') }}
+                className="text-[10px] font-bold px-2 py-0.5 rounded bg-white/[0.06] hover:bg-white/[0.12] text-teal-400 border border-white/10"
+              >
+                Use Pune
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => { setLat(''); setLon(''); setAddress('') }}
+                className="text-[10px] font-bold px-2 py-0.5 rounded bg-white/[0.06] hover:bg-red-500/20 text-slate-400 hover:text-red-300 border border-white/10"
+              >
+                Clear
+              </button>
+            )}
+          </div>
+        </div>
 
         <div className="mt-1">
           <LocationPickerMap
             lat={Number.isFinite(latNum) ? latNum : 18.5204}
             lon={Number.isFinite(lonNum) ? lonNum : 73.8567}
+            hasSelectedCoordinates={hasSelectedCoords}
             onSelect={(newLat, newLon, newAddress) => {
               setLat(newLat.toFixed(6))
               setLon(newLon.toFixed(6))
@@ -232,6 +369,7 @@ export default function UploadPanel({
         >
           {supplierBill?.preview ? (
             <div className="relative">
+              {/* eslint-disable-next-line @next/next/no-img-element */}
               <img src={supplierBill.preview} alt="Supplier Bill" className="w-full h-28 object-cover" />
               <div className="absolute inset-0 bg-gradient-to-t from-black/60 to-transparent flex items-end p-2">
                 <p className="text-[10px] text-white font-medium truncate">{supplierBill.file.name}</p>
@@ -249,6 +387,40 @@ export default function UploadPanel({
         <input ref={billRef} type="file" accept="image/jpeg,image/jpg,image/png" onChange={e => {
           const f = e.target.files?.[0]
           if (f) setSupplierBill({ file: f, preview: URL.createObjectURL(f) })
+        }} className="hidden" />
+      </div>
+
+      {/* Payment Receipt (Optional Date Reconciliation) */}
+      <div>
+        <div className="flex items-center justify-between mb-2">
+          <label className="text-xs font-bold text-slate-300">
+            Payment Receipt <span className="text-slate-600 font-normal">(Optional Date Check)</span>
+          </label>
+          {paymentReceipt && (
+            <button onClick={() => setPaymentReceipt(null)} className="text-[10px] text-slate-500 hover:text-red-400">Clear</button>
+          )}
+        </div>
+        <div
+          onClick={() => receiptRef.current?.click()}
+          className={`upload-zone overflow-hidden ${paymentReceipt ? 'border-teal-500/30' : ''}`}
+        >
+          {paymentReceipt?.preview ? (
+            <div className="relative">
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img src={paymentReceipt.preview} alt="Payment Receipt" className="w-full h-24 object-cover" />
+              <div className="absolute inset-0 bg-gradient-to-t from-black/60 to-transparent flex items-end p-2">
+                <p className="text-[10px] text-white font-medium truncate">{paymentReceipt.file.name}</p>
+              </div>
+            </div>
+          ) : (
+            <div className="p-3 text-center">
+              <p className="text-xs text-slate-500 font-medium">Upload UPI / supplier payment slip</p>
+            </div>
+          )}
+        </div>
+        <input ref={receiptRef} type="file" accept="image/jpeg,image/jpg,image/png" onChange={e => {
+          const f = e.target.files?.[0]
+          if (f) setPaymentReceipt({ file: f, preview: URL.createObjectURL(f) })
         }} className="hidden" />
       </div>
 
@@ -319,6 +491,19 @@ export default function UploadPanel({
           </div>
         ))}
       </div>
+
+      {/* DPDP Merchant Consent */}
+      <label className="flex items-start gap-2.5 p-3 rounded-xl bg-white/[0.02] border border-white/[0.08] cursor-pointer">
+        <input
+          type="checkbox"
+          checked={consentGranted}
+          onChange={e => setConsentGranted(e.target.checked)}
+          className="mt-0.5 rounded border-slate-600 text-teal-500 focus:ring-teal-500"
+        />
+        <span className="text-[11px] text-slate-400 leading-snug">
+          <strong className="text-slate-200">DPDP Consent:</strong> Merchant explicitly authorizes storefront photo &amp; financial document verification.
+        </span>
+      </label>
 
       {/* Fraud summary badges */}
       {showFraudSummary && (
