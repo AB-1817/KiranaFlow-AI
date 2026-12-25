@@ -18,6 +18,7 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 import api  # noqa: E402
+from underwriting import paths, pipeline  # noqa: E402
 import assessment_service as jobs  # noqa: E402
 import gatekeeper  # noqa: E402
 import storage  # noqa: E402
@@ -36,8 +37,8 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     configure_database(url)
     init_db(url)
     rate_limiter.reset()
-    monkeypatch.setattr(api, "TEMP_UPLOADS_DIR", tmp_path / "uploads")
-    monkeypatch.setattr(api, "REPORT_THUMBS_DIR", tmp_path / "thumbs")
+    monkeypatch.setattr(paths, "TEMP_UPLOADS_DIR", tmp_path / "uploads")
+    monkeypatch.setattr(paths, "REPORT_THUMBS_DIR", tmp_path / "thumbs")
     (tmp_path / "uploads").mkdir()
     (tmp_path / "thumbs").mkdir()
     yield TestClient(api.app)
@@ -121,7 +122,7 @@ def test_worker_restart_mid_run_still_completes_the_assessment(client: TestClien
     assert stats["succeeded"] == 1
     result = client.get(f"/v1/assessments/{asm_id}", headers={"X-API-Key": key}).json()
     assert result["status"] == "completed"
-    assert not (api.TEMP_UPLOADS_DIR / f"v1_{asm_id}").exists()
+    assert not (paths.TEMP_UPLOADS_DIR / f"v1_{asm_id}").exists()
 
 
 def test_job_that_keeps_failing_marks_the_assessment_failed(client: TestClient, monkeypatch: pytest.MonkeyPatch):
@@ -132,7 +133,7 @@ def test_job_that_keeps_failing_marks_the_assessment_failed(client: TestClient, 
     def _boom(**_kwargs):
         raise RuntimeError("model crashed")
 
-    monkeypatch.setattr(api, "execute_underwriting_session", _boom)
+    monkeypatch.setattr(pipeline, "execute_underwriting_session", _boom)
     db = get_session_factory()()
     try:
         for _ in range(3):

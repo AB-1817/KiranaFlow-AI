@@ -13,7 +13,7 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-import api  # noqa: E402
+from underwriting import financials  # noqa: E402
 import capture  # noqa: E402
 import fraudengine  # noqa: E402
 import metadata_auditor  # noqa: E402
@@ -111,7 +111,7 @@ def test_demo_compares_only_within_one_upload(tmp_path: Path, monkeypatch: pytes
 
 
 def test_missing_documents_do_not_lower_trust():
-    result = api._get_fraud_flags({"shelf_density_index": 0.4, "total_product_detections": 60,
+    result = financials._get_fraud_flags({"shelf_density_index": 0.4, "total_product_detections": 60,
                                    "inventory_value_proxy": 9000}, {}, False, False, None)
     assert result["stock_trust"] == 1.0
     assert not any("Bank statement" in f or "Supplier bill" in f for f in result["flags"])

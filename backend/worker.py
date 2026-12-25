@@ -11,10 +11,11 @@ import threading
 import time
 
 from observability import configure_error_alerts, configure_logging
+from underwriting import paths
 
 configure_logging()
 
-import api  # noqa: E402  (registers the assessment job handler)
+import v1  # noqa: E402,F401  (registers the assessment job handler)
 from assessment_service import process_pending_jobs, purge_expired_media_artifacts  # noqa: E402
 from db import get_session_factory, init_db  # noqa: E402
 
@@ -36,7 +37,7 @@ def main() -> None:
         db = get_session_factory()()
         try:
             if time.time() - last_purge >= PURGE_EVERY_SECONDS:
-                purge_expired_media_artifacts(api.TEMP_UPLOADS_DIR, api.REPORT_THUMBS_DIR, db=db)
+                purge_expired_media_artifacts(paths.TEMP_UPLOADS_DIR, paths.REPORT_THUMBS_DIR, db=db)
                 last_purge = time.time()
             processed = process_pending_jobs(db, max_jobs=1)["processed"]
         except Exception:

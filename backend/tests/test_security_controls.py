@@ -16,6 +16,7 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 import api  # noqa: E402
+from underwriting import pipeline  # noqa: E402
 import calibration  # noqa: E402
 import demo  # noqa: E402
 from db import configure_database, init_db  # noqa: E402
@@ -178,10 +179,10 @@ def test_pilot_mode_never_auto_approves(client: TestClient, monkeypatch: pytest.
         "total_products_detected": 90, "total_bbox_area": 1000, "total_image_area": 921600,
         "overall_shelf_density_index": 0.5, "avg_detections_per_image": 30.0, "image_count": 3,
     }
-    monkeypatch.setattr(api, "extract_vision_features", lambda paths: dict(vision))
-    monkeypatch.setattr(api, "audit_image_batch", lambda *a, **k: {"flags": [], "overall_confidence": 1.0})
-    monkeypatch.setattr(api, "precheck_batch_integrity", lambda paths: {"passed": True})
-    monkeypatch.setattr(api, "validate_store_batch", lambda *a, **k: {"passed": True})
+    monkeypatch.setattr(pipeline, "extract_vision_features", lambda paths: dict(vision))
+    monkeypatch.setattr(pipeline, "audit_image_batch", lambda *a, **k: {"flags": [], "overall_confidence": 1.0})
+    monkeypatch.setattr(pipeline, "precheck_batch_integrity", lambda paths: {"passed": True})
+    monkeypatch.setattr(pipeline, "validate_store_batch", lambda *a, **k: {"passed": True})
     photos = []
     for i in range(3):
         buf = io.BytesIO()

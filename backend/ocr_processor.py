@@ -13,7 +13,6 @@ import logging
 import os
 import re
 import shutil
-from datetime import date
 from typing import Any, Dict, Optional
 
 logger = logging.getLogger("kiranaflow.ocr")

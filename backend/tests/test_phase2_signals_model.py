@@ -22,6 +22,7 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 import api  # noqa: E402
+from underwriting import paths, pipeline  # noqa: E402
 import bank_parser  # noqa: E402
 import fraudengine  # noqa: E402
 import fusion_engine  # noqa: E402
@@ -44,8 +45,8 @@ def isolate_runtime_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
     thumbs_dir = tmp_path / "_report_thumbs"
     thumbs_dir.mkdir(parents=True, exist_ok=True)
-    monkeypatch.setattr(api, "REPORT_THUMBS_DIR", thumbs_dir)
-    monkeypatch.setattr(api, "TEMP_UPLOADS_DIR", tmp_path / "temp_uploads")
+    monkeypatch.setattr(paths, "REPORT_THUMBS_DIR", thumbs_dir)
+    monkeypatch.setattr(paths, "TEMP_UPLOADS_DIR", tmp_path / "temp_uploads")
     (tmp_path / "temp_uploads").mkdir(parents=True, exist_ok=True)
 
     gatekeeper.set_gatekeeper_test_hooks(semantic_fn=None, coco_fn=None)
@@ -419,7 +420,7 @@ def test_predict_wires_real_shap_pune_geo_bank_and_payment_mismatch(
         coco_fn=lambda _: [],
     )
     monkeypatch.setattr(
-        api,
+        pipeline,
         "extract_vision_features",
         lambda paths: {
             "shelf_density_index": 0.65,
@@ -454,7 +455,7 @@ def test_predict_wires_real_shap_pune_geo_bank_and_payment_mismatch(
         },
     )
     monkeypatch.setattr(
-        api,
+        pipeline,
         "audit_image_batch",
         lambda paths, claimed_lat=None, claimed_lon=None, original_filenames=None: {
             "overall_confidence": 0.95,
@@ -465,9 +466,9 @@ def test_predict_wires_real_shap_pune_geo_bank_and_payment_mismatch(
     monkeypatch.setattr(osm_cache, "_CACHE_DIR", tmp_path / "no_osm_cache")
     monkeypatch.setattr(geoutils, "OSMNX_AVAILABLE", False)
 
-    monkeypatch.setattr(api, "OCR_AVAILABLE", True)
+    monkeypatch.setattr(pipeline, "OCR_AVAILABLE", True)
     monkeypatch.setattr(
-        api,
+        pipeline,
         "_ocr_process_bill",
         lambda _: {
             "supplier_name": "METRO CASH & CARRY",
@@ -478,7 +479,7 @@ def test_predict_wires_real_shap_pune_geo_bank_and_payment_mismatch(
         },
     )
     monkeypatch.setattr(
-        api,
+        pipeline,
         "_ocr_process_receipt",
         lambda _: {
             "payment_date": "2026-02-18",
@@ -488,7 +489,7 @@ def test_predict_wires_real_shap_pune_geo_bank_and_payment_mismatch(
         },
     )
     monkeypatch.setattr(
-        api,
+        pipeline,
         "run_truth_layer",
         lambda stock_val, bill_path: {
             "supplier_name": "METRO CASH & CARRY",

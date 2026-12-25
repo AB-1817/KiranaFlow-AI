@@ -21,6 +21,7 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 import api  # noqa: E402
+from underwriting import paths, pipeline  # noqa: E402
 import assessment_service  # noqa: E402
 import bank_parser  # noqa: E402
 import db as db_mod  # noqa: E402
@@ -118,8 +119,8 @@ def enterprise_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     thumbs_dir = temp_uploads / "_report_thumbs"
     temp_uploads.mkdir(parents=True, exist_ok=True)
     thumbs_dir.mkdir(parents=True, exist_ok=True)
-    monkeypatch.setattr(api, "TEMP_UPLOADS_DIR", temp_uploads)
-    monkeypatch.setattr(api, "REPORT_THUMBS_DIR", thumbs_dir)
+    monkeypatch.setattr(paths, "TEMP_UPLOADS_DIR", temp_uploads)
+    monkeypatch.setattr(paths, "REPORT_THUMBS_DIR", thumbs_dir)
     monkeypatch.setattr(osm_cache, "_CACHE_DIR", tmp_path / "osm_cache")
     monkeypatch.setattr(geoutils, "OSMNX_AVAILABLE", False)
 
@@ -132,9 +133,9 @@ def enterprise_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         },
         coco_fn=lambda _: [],
     )
-    monkeypatch.setattr(api, "extract_vision_features", _mock_vision_payload)
+    monkeypatch.setattr(pipeline, "extract_vision_features", _mock_vision_payload)
     monkeypatch.setattr(
-        api,
+        pipeline,
         "audit_image_batch",
         lambda paths, claimed_lat=None, claimed_lon=None, original_filenames=None: {
             "overall_confidence": 0.95,
@@ -290,7 +291,7 @@ def test_dpdp_face_blur_consent_and_erasure_lifecycle(enterprise_env, tmp_path: 
     assert ok_resp.status_code == 200, ok_resp.text
     asm_id = ok_resp.json()["assessment_id"]
     assert ok_resp.json()["consent_id"] == "dpdp_rcpt_99"
-    thumb_path = api.REPORT_THUMBS_DIR / f"{asm_id}.jpg"
+    thumb_path = paths.REPORT_THUMBS_DIR / f"{asm_id}.jpg"
     assert thumb_path.exists()
 
     del_resp = client.delete(
