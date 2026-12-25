@@ -43,7 +43,7 @@ backend/
   scripts/          model export, detector evaluation, retraining, map cache
   tests/
 frontend/app/       underwrite, dashboard, portfolio, audit, console
-docs/               model card
+docs/               model card, runbook, load test, data retention
 render.yaml         Render deployment (web, worker, database)
 ```
 
@@ -107,12 +107,16 @@ npx tsc --noEmit && npm run lint && npm run build
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `ENVIRONMENT` | `development` | `production` requires secrets and the gatekeeper models |
+| `ENVIRONMENT` | `development` | anything else, such as `staging` or `production`, requires secrets and the gatekeeper models |
 | `DATABASE_URL` | local SQLite | PostgreSQL connection string |
 | `KIRANAFLOW_ADMIN_TOKEN` | dev token outside production | platform admin |
 | `KIRANAFLOW_MASTER_KEY` | | encrypts webhook secrets; signs operator sessions if no JWT secret |
 | `KIRANAFLOW_JWT_SECRET` | | signs operator sessions |
 | `OPERATOR_SESSION_MINUTES` | 60 | operator sign-in lifetime |
+| `REQUIRE_MFA` | on outside local development | second factor needed to approve |
+| `MONITOR_TOKEN` | | read-only access to `/ops/status` for alerts |
+| `ASSESSMENT_RETENTION_DAYS` | 0 (keep) | scrub assessment details after this |
+| `REVIEW_CONTACT_RETENTION_DAYS` | 90 | delete applicant contacts after a review is resolved |
 | `CORS_ALLOWED_ORIGINS` | `http://localhost:3000` | comma-separated frontend addresses |
 | `TRUSTED_PROXY_HOPS` | 0 | proxies in front of the API, for per-IP limits |
 | `DEMO_RATE_LIMIT_PER_MINUTE` | 10 | public demo limit per IP |

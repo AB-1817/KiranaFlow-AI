@@ -43,6 +43,7 @@ from gatekeeper import (
 )
 from observability import RequestIdMiddleware, configure_error_alerts, configure_logging
 from privacy import face_blur_available
+from retention import apply_retention
 from security import verify_admin_token
 from sizing import (
     STORE_CATEGORIES,
@@ -88,6 +89,7 @@ async def lifespan(_app: FastAPI):
         sess = get_session_factory()()
         try:
             purge_expired_demo_results(sess)
+            apply_retention(sess)
             worker_mode = os.getenv("ASSESSMENT_QUEUE", "inline").lower() == "worker"
             job_stats = process_pending_jobs(
                 sess, max_jobs=10, exclude_types=("assessment_run",) if worker_mode else ()

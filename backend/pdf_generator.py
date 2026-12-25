@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from borrower import explain
 import os
 from io import BytesIO
 from typing import Any, Dict, Optional
@@ -231,6 +232,13 @@ def generate_sanction_report(
                 elements.append(Paragraph(f"• [{code}]", normal_style))
 
     elements.append(Spacer(1, 8))
+
+    if reason_codes:
+        elements.append(Paragraph("<b>What this means for the applicant:</b>", normal_style))
+        for line in explain(reason_codes):
+            elements.append(Paragraph(f"• {line}", normal_style))
+        elements.append(Paragraph("To ask for a review, quote this assessment reference.", normal_style))
+        elements.append(Spacer(1, 8))
 
     ocr_status = str(provenance.get("ocr_status") or "not_provided")
     bank_status = str(provenance.get("bank_parser_status") or "not_provided")

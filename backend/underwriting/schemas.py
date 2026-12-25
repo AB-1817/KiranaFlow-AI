@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
+
+from borrower import explain
 
 from sizing import (
     ESTIMATE_LABEL,
@@ -104,6 +106,8 @@ class PredictionResponse(BaseModel):
     # Status & decisioning
     decision_status: str = "MANUAL_REVIEW"
     reason_codes: List[str] = Field(default_factory=list)
+    # The same reasons in words an applicant can act on.
+    borrower_explanation: List[str] = Field(default_factory=list)
     fraud_status: str
     review_route: str
     fraud_flags: List[str]
@@ -126,3 +130,9 @@ class PredictionResponse(BaseModel):
     estimate_label: str = ESTIMATE_LABEL
     loan_sizing: Optional[Dict[str, Any]] = None
     model_estimate: Optional[Dict[str, Any]] = None
+
+    @model_validator(mode="after")
+    def _explain_reasons(self) -> "PredictionResponse":
+        if not self.borrower_explanation:
+            self.borrower_explanation = explain(self.reason_codes)
+        return self

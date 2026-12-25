@@ -308,6 +308,9 @@ export default function Home() {
                   </span>
                 )}
               </div>
+              {errorDetail?.borrower_explanation?.map(line => (
+                <p key={line} className="text-sm text-slate-300 pl-8">{line}</p>
+              ))}
               {errorDetail?.reason_codes && errorDetail.reason_codes.length > 0 && (
                 <div className="flex flex-wrap gap-1.5 pl-8">
                   {errorDetail.reason_codes.map(code => (

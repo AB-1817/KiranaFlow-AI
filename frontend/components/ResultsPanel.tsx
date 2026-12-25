@@ -8,6 +8,7 @@ import {
   PolarAngleAxis, PolarRadiusAxis,
 } from 'recharts'
 import InnovationsPanel from './InnovationsPanel'
+import ApplicantReasons from '@/components/ApplicantReasons'
 import LoanSizingPanel from './LoanSizingPanel'
 import { downloadReport } from '@/lib/api'
 
@@ -276,6 +277,8 @@ export default function ResultsPanel({ result, apiKey }: Props) {
           </div>
         </div>
       </div>
+
+      <ApplicantReasons reasons={result.borrower_explanation} />
 
       <LoanSizingPanel key={result.session_id} result={result} apiKey={apiKey} />
 

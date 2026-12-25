@@ -12,13 +12,13 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from db import get_session_factory  # noqa: E402
-from models_db import OperatorUser, Webhook  # noqa: E402
+from models_db import OperatorUser, ReviewRequest, Webhook  # noqa: E402
 from security import decrypt_webhook_secret, encrypt_webhook_secret  # noqa: E402
 
 
 def rotate(db) -> int:
     count = 0
-    for model, column in ((Webhook, "secret_encrypted"), (OperatorUser, "totp_secret_enc")):
+    for model, column in ((Webhook, "secret_encrypted"), (OperatorUser, "totp_secret_enc"), (ReviewRequest, "contact_encrypted")):
         for row in db.query(model).all():
             value = getattr(row, column)
             if value:

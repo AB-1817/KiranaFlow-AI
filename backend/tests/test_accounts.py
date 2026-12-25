@@ -167,7 +167,7 @@ def test_migrations_upgrade_roll_back_and_upgrade_again(tmp_path: Path):
 
     alembic("upgrade", "head")
     assert "mfa_enabled" in columns()
-    alembic("downgrade", "-1")
+    alembic("downgrade", "0005_capture_tokens")
     assert "mfa_enabled" not in columns() and "password_hash" in columns()
     alembic("upgrade", "head")
     alembic("downgrade", "base")

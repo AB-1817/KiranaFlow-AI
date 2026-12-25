@@ -65,6 +65,8 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
           <div className="max-w-[1800px] mx-auto px-6 py-5">
             <p className="text-center text-xs font-medium" style={{ color: 'var(--muted)' }}>
               KiranaFlow AI · Computer Vision + ML Underwriting · NBFC Analyst Workstation
+              {' · '}
+              <a href="/privacy" className="underline">Privacy and review requests</a>
             </p>
           </div>
         </footer>

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import time
+from borrower import explain
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -160,6 +161,7 @@ def execute_underwriting_session(
             detail={
                 "error": "INVALID_STORE_EVIDENCE",
                 "reason_codes": integrity_res["reason_codes"],
+                "borrower_explanation": explain(integrity_res["reason_codes"]),
                 "message": "Uploaded image(s) failed integrity validation (corrupt, blank, or low resolution).",
                 "per_image": integrity_res["per_image"],
             },
@@ -204,6 +206,7 @@ def execute_underwriting_session(
             detail={
                 "error": "INVALID_STORE_EVIDENCE",
                 "reason_codes": gatekeeper_res["reason_codes"],
+                "borrower_explanation": explain(gatekeeper_res["reason_codes"]),
                 "message": gatekeeper_res["message"],
                 "per_image": gatekeeper_res["per_image"],
             },

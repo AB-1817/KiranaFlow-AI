@@ -159,6 +159,7 @@ export interface PredictionResponse {
   // Decisioning & status
   decision_status?: 'AUTO_APPROVE' | 'MANUAL_REVIEW' | 'REJECTED_FRAUD' | 'REJECTED_INVALID_EVIDENCE' | string
   reason_codes?: string[]
+  borrower_explanation?: string[]
   fraud_status: string
   review_route: string
   fraud_flags: string[]
@@ -203,10 +204,12 @@ export interface GatekeeperRejectionDetail {
   error?: string
   message?: string
   reason_codes?: string[]
+  borrower_explanation?: string[]
   per_image?: Array<{
     file?: string
     passed?: boolean
     reason_codes?: string[]
+    borrower_explanation?: string[]
   }>
 }
 

@@ -474,3 +474,13 @@ export async function deleteAssessmentMedia(
   if (!res.ok) throw await parseErrorResponse(res)
   return res.json()
 }
+
+export async function requestReview(assessmentId: string, contact: string, message: string): Promise<{ message: string }> {
+  const res = await fetch(`${API_BASE_URL}/v1/review-requests`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ assessment_id: assessmentId, contact, message }),
+  })
+  if (!res.ok) throw await parseErrorResponse(res)
+  return res.json()
+}
