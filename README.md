@@ -47,6 +47,10 @@ docs/               model card, runbook, load test, data retention, pilot summar
 render.yaml         Render deployment (web, worker, database)
 ```
 
+## Architecture
+
+![KiranaFlow AI architecture: the browser and lender systems call a FastAPI service, which runs the underwriting pipeline, with a worker for queued jobs and PostgreSQL and object storage behind them](docs/architecture.png)
+
 ## Run it locally
 
 Needs Python 3.11, Node 22 and Git. Tesseract is optional (bill and receipt OCR).
